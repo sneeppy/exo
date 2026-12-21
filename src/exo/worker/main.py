@@ -389,7 +389,7 @@ class Worker:
                         self._failed_download_backoff.record_attempt(instance_id)
 
                     found_path = await to_thread.run_sync(
-                        resolve_existing_model, model_id, shard.model_card
+                        resolve_existing_model, model_id, shard.model_card, shard
                     )
                     if found_path is not None:
                         logger.info(f"Model {model_id} found at {found_path}")

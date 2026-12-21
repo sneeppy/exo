@@ -33,6 +33,7 @@ from exo.shared.types.worker.runners import (
     RunnerStatus,
     RunnerWarmingUp,
 )
+from exo.shared.types.worker.shards import covers
 from exo.utils.keyed_backoff import KeyedBackoff
 from exo.worker.runner.supervisor import RunnerSupervisor
 
@@ -202,10 +203,13 @@ def _model_needs_download(
             runner.status, (RunnerIdle, RunnerConnecting, RunnerConnected)
         ):
             continue  # loading or past it: the model is on disk
-        model_id = runner.bound_instance.bound_shard.model_card.model_id
+        shard = runner.bound_instance.bound_shard
+        model_id = shard.model_card.model_id
         instance_id = runner.bound_instance.instance.instance_id
         status = download_status.get(model_id)
-        if isinstance(status, (DownloadOngoing, DownloadCompleted)):
+        if isinstance(status, (DownloadOngoing, DownloadCompleted)) and covers(
+            status.shard_metadata, shard
+        ):
             continue
         if (
             failed_download_backoff.should_proceed(instance_id)
@@ -281,10 +285,13 @@ def _load_model(
             nid in global_download_status
             and any(
                 isinstance(dp, DownloadCompleted)
-                and dp.shard_metadata.model_card.model_id == shard_assignments.model_id
+                and covers(
+                    dp.shard_metadata,
+                    shard_assignments.runner_to_shard[runner_id],
+                )
                 for dp in global_download_status[nid]
             )
-            for nid in shard_assignments.node_to_runner
+            for nid, runner_id in shard_assignments.node_to_runner.items()
         )
         if not all_local_downloads_complete:
             continue

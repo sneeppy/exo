@@ -27,7 +27,7 @@ import anyio
 from anyio import BrokenResourceError, ClosedResourceError, to_thread
 from loguru import logger
 
-from exo.download import store, transfer
+from exo.download import shard_files, store, transfer
 from exo.download.hub import Hub, PermanentError, RevisionGoneError
 from exo.download.store import NotEnoughSpaceError
 from exo.download.transfer import (
@@ -60,7 +60,7 @@ from exo.shared.types.worker.downloads import (
     DownloadProgressData,
     is_not_on_disk,
 )
-from exo.shared.types.worker.shards import ShardMetadata, whole_model_shard
+from exo.shared.types.worker.shards import ShardMetadata, covers, whole_model_shard
 from exo.utils.channels import Receiver, Sender
 from exo.utils.task_group import TaskGroup
 
@@ -163,10 +163,17 @@ class DownloadCoordinator:
     async def _start(self, shard: ShardMetadata) -> None:
         model_id = shard.model_card.model_id
         model = self._models.setdefault(model_id, _Model(shard))
-        if model.running is not None or isinstance(model.status, DownloadCompleted):
-            # Workers only ask when the cluster's state lacks this status: repeat it
-            if model.status is not None:
-                await self._send(model.status)
+        if model.running is not None:
+            if covers(model.shard, shard):
+                # Workers only ask when the cluster's state lacks this status: repeat it
+                if model.status is not None:
+                    await self._send(model.status)
+                return
+            await self._stop(model)
+        elif isinstance(model.status, DownloadCompleted) and covers(
+            model.status.shard_metadata, shard
+        ):
+            await self._send(model.status)
             return
         model.shard = shard
         model.generation += 1
@@ -300,6 +307,8 @@ class DownloadCoordinator:
                             progress,
                             self._locks,
                             lambda repo: self._reserved(model, repo),
+                            shard=model.shard,
+                            settings=settings,
                         ),
                         progress,
                         settings,
@@ -402,11 +411,11 @@ class DownloadCoordinator:
 
     def _completed(self, model: _Model, directory: Path) -> DownloadCompleted:
         manifest = store.read_manifest(directory)
-        total = (
-            Memory.from_bytes(manifest.total)
-            if manifest is not None
-            else model.shard.model_card.storage_size
-        )
+        if manifest is not None:
+            files = shard_files.needed_files(directory, manifest.files, model.shard)
+            total = Memory.from_bytes(sum(f.size for f in files))
+        else:
+            total = model.shard.model_card.storage_size
         return DownloadCompleted(
             node_id=self.node_id,
             shard_metadata=model.shard,
@@ -418,7 +427,7 @@ class DownloadCoordinator:
     def _idle_status(self, model: _Model) -> DownloadProgress:
         """Completed or Pending, from what is on disk (blocking)."""
         card = model.shard.model_card
-        found = store.find_complete(card.model_id, card)
+        found = store.find_complete(card.model_id, card, shard=model.shard)
         if found is not None:
             return self._completed(model, found)
         directory = next(
@@ -429,10 +438,9 @@ class DownloadCoordinator:
         if directory is not None:
             manifest = store.read_manifest(directory)
             if manifest is not None:
-                total = manifest.total
-                downloaded = sum(
-                    store.present_bytes(directory, f) for f in manifest.files
-                )
+                files = shard_files.needed_files(directory, manifest.files, model.shard)
+                total = sum(f.size for f in files)
+                downloaded = sum(store.present_bytes(directory, f) for f in files)
             else:
                 downloaded = min(store.legacy_present_bytes(directory), total)
         return DownloadPending(

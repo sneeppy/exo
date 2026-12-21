@@ -9,6 +9,10 @@ import pytest
 from mlx.utils import tree_flatten
 from mlx_lm.models.llama import Model, ModelArgs
 
+from exo.shared.models.model_cards import ModelCard, ModelTask
+from exo.shared.types.common import ModelId
+from exo.shared.types.memory import Memory
+from exo.shared.types.worker.shards import PipelineShardMetadata
 from exo.worker.engines.mlx.utils_mlx import MissingWeightsError, load_model_checked
 
 CONFIG = {
@@ -44,3 +48,40 @@ def test_missing_parameter_is_refused(tmp_path: Path) -> None:
     _write_checkpoint(tmp_path, drop="model.layers.1.self_attn.q_proj.weight")
     with pytest.raises(MissingWeightsError, match="model.layers.1.self_attn.q_proj"):
         load_model_checked(tmp_path)
+
+
+def _pipeline_shard(start: int, end: int) -> PipelineShardMetadata:
+    card = ModelCard(
+        model_id=ModelId("test/llama"),
+        storage_size=Memory.from_bytes(1024),
+        n_layers=2,
+        hidden_size=32,
+        supports_tensor=False,
+        tasks=[ModelTask.TextGeneration],
+    )
+    return PipelineShardMetadata(
+        model_card=card,
+        device_rank=0 if start == 0 else 1,
+        world_size=2,
+        start_layer=start,
+        end_layer=end,
+        n_layers=2,
+    )
+
+
+def test_partial_pipeline_shard_allows_missing_other_layer_weights(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("EXO_PER_NODE_DOWNLOAD", "1")
+    _write_checkpoint(tmp_path, drop="model.layers.1.self_attn.q_proj.weight")
+    model = load_model_checked(tmp_path, _pipeline_shard(0, 1))
+    assert len(tree_flatten(model.parameters())) > 0
+
+
+def test_partial_pipeline_shard_refuses_missing_own_layer_weights(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("EXO_PER_NODE_DOWNLOAD", "1")
+    _write_checkpoint(tmp_path, drop="model.layers.0.self_attn.q_proj.weight")
+    with pytest.raises(MissingWeightsError, match="model.layers.0.self_attn.q_proj"):
+        load_model_checked(tmp_path, _pipeline_shard(0, 1))

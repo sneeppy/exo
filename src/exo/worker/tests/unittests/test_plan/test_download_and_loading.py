@@ -1,3 +1,5 @@
+import pytest
+
 import exo.worker.plan as plan_mod
 from exo.shared.types.common import NodeId
 from exo.shared.types.memory import Memory
@@ -156,6 +158,91 @@ def test_plan_does_not_request_download_when_shard_already_downloaded():
         global_download_status=global_download_status,
         instances=instances,
         all_runners=all_runners,
+        instance_backoff=KeyedBackoff(),
+        download_backoff=KeyedBackoff(),
+    )
+
+    assert not isinstance(result, plan_mod.DownloadModel)
+
+
+def test_plan_requests_download_when_completed_shard_does_not_cover_assigned(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("EXO_PER_NODE_DOWNLOAD", "1")
+    completed_shard = get_pipeline_shard_metadata(
+        MODEL_A_ID, device_rank=0, world_size=2
+    ).model_copy(update={"start_layer": 0, "end_layer": 16})
+    assigned_shard = get_pipeline_shard_metadata(
+        MODEL_A_ID, device_rank=1, world_size=2
+    ).model_copy(update={"start_layer": 16, "end_layer": 32})
+    instance = get_mlx_ring_instance(
+        instance_id=INSTANCE_1_ID,
+        model_id=MODEL_A_ID,
+        node_to_runner={NODE_A: RUNNER_1_ID},
+        runner_to_shard={RUNNER_1_ID: assigned_shard},
+    )
+    bound_instance = BoundInstance(
+        instance=instance, bound_runner_id=RUNNER_1_ID, bound_node_id=NODE_A
+    )
+    runner = FakeRunnerSupervisor(bound_instance=bound_instance, status=RunnerIdle())
+
+    global_download_status: dict[NodeId, list[DownloadProgress]] = {
+        NODE_A: [
+            DownloadCompleted(
+                shard_metadata=completed_shard, node_id=NODE_A, total=Memory()
+            )
+        ],
+    }
+
+    result = plan_mod.plan(
+        node_id=NODE_A,
+        runners={RUNNER_1_ID: runner},  # type: ignore
+        global_download_status=global_download_status,
+        instances={INSTANCE_1_ID: instance},
+        all_runners={RUNNER_1_ID: RunnerIdle()},
+        instance_backoff=KeyedBackoff(),
+        download_backoff=KeyedBackoff(),
+    )
+
+    assert isinstance(result, plan_mod.DownloadModel)
+    assert result.shard_metadata == assigned_shard
+
+
+def test_plan_does_not_request_download_when_completed_shard_covers_assigned(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("EXO_PER_NODE_DOWNLOAD", "1")
+    completed_shard = get_pipeline_shard_metadata(
+        MODEL_A_ID, device_rank=0, world_size=1
+    ).model_copy(update={"start_layer": 0, "end_layer": 32})
+    assigned_shard = get_pipeline_shard_metadata(
+        MODEL_A_ID, device_rank=0, world_size=2
+    ).model_copy(update={"start_layer": 0, "end_layer": 16})
+    instance = get_mlx_ring_instance(
+        instance_id=INSTANCE_1_ID,
+        model_id=MODEL_A_ID,
+        node_to_runner={NODE_A: RUNNER_1_ID},
+        runner_to_shard={RUNNER_1_ID: assigned_shard},
+    )
+    bound_instance = BoundInstance(
+        instance=instance, bound_runner_id=RUNNER_1_ID, bound_node_id=NODE_A
+    )
+    runner = FakeRunnerSupervisor(bound_instance=bound_instance, status=RunnerIdle())
+
+    global_download_status: dict[NodeId, list[DownloadProgress]] = {
+        NODE_A: [
+            DownloadCompleted(
+                shard_metadata=completed_shard, node_id=NODE_A, total=Memory()
+            )
+        ],
+    }
+
+    result = plan_mod.plan(
+        node_id=NODE_A,
+        runners={RUNNER_1_ID: runner},  # type: ignore
+        global_download_status=global_download_status,
+        instances={INSTANCE_1_ID: instance},
+        all_runners={RUNNER_1_ID: RunnerIdle()},
         instance_backoff=KeyedBackoff(),
         download_backoff=KeyedBackoff(),
     )
