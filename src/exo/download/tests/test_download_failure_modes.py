@@ -21,6 +21,7 @@ from typing import cast
 
 import pytest
 
+from exo.download import store
 from exo.download.tests.fake_hub import (
     Corrupt,
     FakeHub,
@@ -473,6 +474,42 @@ async def test_two_shards_of_one_model_download_once(
         await node.start_download(REPO, shard_for(card, 1, 2))
         await assert_complete(node, repo)
         assert refetched(hub, repo) == 0
+
+
+async def test_pipeline_shard_downloads_only_its_files(
+    hub: FakeHub, repo: FakeRepo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("EXO_PER_NODE_DOWNLOAD", "1")
+    card = card_for(repo)
+    async with node_for(hub, repo, tmp_path, worker=False) as node:
+        await node.start_download(REPO, shard_for(card, 0, 1))
+        completed = await node.wait_for(REPO, DownloadCompleted)
+        assert hub.count(path=SHARD1) >= 1
+        assert hub.count(path=SHARD2) == 0
+        on_disk = node.files_on_disk(REPO)
+        assert SHARD1 in on_disk
+        assert SHARD2 not in on_disk
+        expected_total = sum(
+            len(data) for path, data in repo.files.items() if path != SHARD2
+        )
+        assert completed.total.in_bytes == expected_total
+        manifest = store.read_manifest(Path(completed.model_directory))
+        assert manifest is not None
+        assert not manifest.complete
+
+        # Switching to the other shard fetches only the missing weight file
+        await node.start_download(REPO, shard_for(card, 1, 2))
+        second = await node.wait_for(
+            REPO,
+            DownloadCompleted,
+            predicate=lambda s: s.shard_metadata.start_layer == 1,
+        )
+        assert hub.count(path=SHARD2) >= 1
+        assert SHARD2 in node.files_on_disk(REPO)
+        assert refetched(hub, repo) == 0
+        manifest_after = store.read_manifest(Path(second.model_directory))
+        assert manifest_after is not None
+        assert manifest_after.complete
 
 
 async def test_one_slow_model_does_not_hold_up_another(

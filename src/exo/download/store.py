@@ -21,6 +21,7 @@ from pathlib import Path
 from loguru import logger
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
+from exo.download import shard_files
 from exo.download.hub import RepoFile
 from exo.shared.constants import (
     EXO_DEFAULT_MODELS_DIR,
@@ -29,6 +30,7 @@ from exo.shared.constants import (
 )
 from exo.shared.models.model_cards import ModelCard, ModelTask
 from exo.shared.types.common import ModelId
+from exo.shared.types.worker.shards import PipelineShardMetadata, ShardMetadata
 from exo.utils.pydantic_ext import FrozenModel
 
 MANIFEST = ".exo-download.json"
@@ -136,22 +138,32 @@ def file_size(path: Path) -> int | None:
         return None
 
 
-def is_complete(model_dir: Path, *, vision_repo_id: ModelId | None = None) -> bool:
-    """Whether every file exo downloads for this model is here and was verified.
+def is_complete(
+    model_dir: Path,
+    *,
+    vision_repo_id: ModelId | None = None,
+    shard: ShardMetadata | None = None,
+) -> bool:
+    """Whether every file exo downloads for this model (or ``shard``) is here and was verified.
 
-    With a manifest: it says so, and every listed file has its listed size (files
-    are only renamed into place after their hash matched). Without one (older exo,
-    copied by hand, read-only dirs) older exo's local rule applies: a safetensors
-    index and every weight file it names; for a separate vision weights repo, which
-    older exo fetched without an index, ``config.json`` and its ``*.safetensors``.
+    With a manifest: for a full download it says so, and every listed file has its
+    listed size (files are only renamed into place after their hash matched); for a
+    partial pipeline shard, every file needed by that shard has its listed size.
+    Without one (older exo, copied by hand, read-only dirs) older exo's local rule
+    applies: a safetensors index and every weight file it names (or those needed by
+    ``shard``); for a separate vision weights repo, which older exo fetched without
+    an index, ``config.json`` and its ``*.safetensors``.
     """
     manifest = read_manifest(model_dir)
     if manifest is not None:
+        if shard_files.is_partial(shard):
+            files = shard_files.needed_files(model_dir, manifest.files, shard)
+            return all(file_size(model_dir / f.path) == f.size for f in files)
         return manifest.complete and all(
             file_size(model_dir / f.path) == f.size for f in manifest.files
         )
     try:
-        if _legacy_complete(model_dir):
+        if _legacy_complete(model_dir, shard=shard):
             return True
         return vision_repo_id is not None and _legacy_vision_complete(
             model_dir, vision_repo_id
@@ -161,10 +173,13 @@ def is_complete(model_dir: Path, *, vision_repo_id: ModelId | None = None) -> bo
         return False
 
 
-def _legacy_complete(model_dir: Path) -> bool:
+def _legacy_complete(
+    model_dir: Path, *, shard: ShardMetadata | None = None
+) -> bool:
     index_files = list(model_dir.glob("**/*.safetensors.index.json"))
     if not index_files:
         return False
+    partial_shard = shard if shard_files.is_partial(shard) else None
     for index_file in index_files:
         try:
             weight_map = json.loads(index_file.read_text()).get("weight_map", {})  # pyright: ignore[reportAny]
@@ -172,8 +187,21 @@ def _legacy_complete(model_dir: Path) -> bool:
             return False
         if not isinstance(weight_map, dict):
             return False
-        for name in set(weight_map.values()):  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]
-            if not (index_file.parent / str(name)).is_file():  # pyright: ignore[reportUnknownArgumentType]
+        if isinstance(partial_shard, PipelineShardMetadata) and all(
+            isinstance(k, str) and isinstance(v, str)
+            for k, v in weight_map.items()  # pyright: ignore[reportUnknownVariableType]
+        ):
+            typed_map: dict[str, str] = weight_map  # pyright: ignore[reportUnknownVariableType]
+            names = shard_files.files_for_layers(
+                typed_map,
+                partial_shard.start_layer,
+                partial_shard.end_layer,
+                partial_shard.n_layers,
+            )
+        else:
+            names = {str(v) for v in weight_map.values()}  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]
+        for name in names:
+            if not (index_file.parent / name).is_file():
                 return False
     return True
 
@@ -219,9 +247,13 @@ def _old_file_list(repo: ModelId) -> list[tuple[str, int | None]] | None:
     return [(e.path, e.size) for e in entries if e.type == "file"]
 
 
-def find_complete(model_id: ModelId, card: ModelCard | None = None) -> Path | None:
-    """The dir holding a complete copy of the model (and of its vision weights repo)."""
-    found = next((d for d in candidates(model_id) if is_complete(d)), None)
+def find_complete(
+    model_id: ModelId,
+    card: ModelCard | None = None,
+    shard: ShardMetadata | None = None,
+) -> Path | None:
+    """The dir holding a complete copy of the model (or ``shard``) and its vision repo."""
+    found = next((d for d in candidates(model_id) if is_complete(d, shard=shard)), None)
     if found is None:
         return None
     sibling = vision_repo(card)

@@ -126,6 +126,73 @@ class TestCompleteness:
         assert store.is_read_only(read_only / NAME)
         assert not store.is_read_only(default / NAME)
 
+    def test_partial_pipeline_shard_complete_with_only_its_files(
+        self, dirs: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from exo.shared.models.model_cards import ModelCard, ModelTask
+        from exo.shared.types.memory import Memory
+        from exo.shared.types.worker.shards import PipelineShardMetadata
+
+        model_dir = dirs[0] / NAME
+        model_dir.mkdir(parents=True, exist_ok=True)
+        index_bytes = json.dumps(
+            {
+                "metadata": {"total_size": 14},
+                "weight_map": {
+                    "model.layers.0.weight": "s1.safetensors",
+                    "model.layers.1.weight": "s2.safetensors",
+                },
+            }
+        ).encode()
+        (model_dir / "config.json").write_bytes(b"{}")
+        (model_dir / "model.safetensors.index.json").write_bytes(index_bytes)
+        (model_dir / "s1.safetensors").write_bytes(b"layer00")
+        manifest = Manifest(
+            repo=str(MODEL_ID),
+            commit="c" * 40,
+            files=[
+                RepoFile(path="config.json", size=2),
+                RepoFile(path="model.safetensors.index.json", size=len(index_bytes)),
+                RepoFile(path="s1.safetensors", size=7),
+                RepoFile(path="s2.safetensors", size=7),
+            ],
+            complete=False,
+        )
+        store.write_manifest(model_dir, manifest)
+
+        card = ModelCard(
+            model_id=MODEL_ID,
+            storage_size=Memory.from_bytes(14),
+            n_layers=2,
+            hidden_size=64,
+            supports_tensor=False,
+            tasks=[ModelTask.TextGeneration],
+        )
+        shard_0 = PipelineShardMetadata(
+            model_card=card,
+            device_rank=0,
+            world_size=2,
+            start_layer=0,
+            end_layer=1,
+            n_layers=2,
+        )
+        shard_1 = PipelineShardMetadata(
+            model_card=card,
+            device_rank=1,
+            world_size=2,
+            start_layer=1,
+            end_layer=2,
+            n_layers=2,
+        )
+
+        monkeypatch.delenv("EXO_PER_NODE_DOWNLOAD", raising=False)
+        assert store.find_complete(MODEL_ID, shard=shard_0) is None
+
+        monkeypatch.setenv("EXO_PER_NODE_DOWNLOAD", "1")
+        assert store.find_complete(MODEL_ID, shard=shard_0) == model_dir
+        assert store.find_complete(MODEL_ID, shard=shard_1) is None
+        assert store.find_complete(MODEL_ID) is None
+
 
 class TestChoosingADir:
     files = [RepoFile(path="model.safetensors", size=1000)]

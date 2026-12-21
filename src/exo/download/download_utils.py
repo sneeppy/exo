@@ -14,21 +14,24 @@ from exo.download.store import Manifest
 from exo.download.transfer import DownloadSettings, Locks, Part, Progress
 from exo.shared.models.model_cards import ModelCard
 from exo.shared.types.common import ModelId
+from exo.shared.types.worker.shards import ShardMetadata
 
 
 def resolve_existing_model(
-    model_id: ModelId, card: ModelCard | None = None
+    model_id: ModelId,
+    card: ModelCard | None = None,
+    shard: ShardMetadata | None = None,
 ) -> Path | None:
-    """The dir of a complete copy of the model (read-only dirs first), if any."""
-    return store.find_complete(model_id, card)
+    """The dir of a complete copy of the model (or ``shard``), read-only dirs first."""
+    return store.find_complete(model_id, card, shard=shard)
 
 
 def is_read_only_model_dir(model_dir: Path) -> bool:
     return store.is_read_only(model_dir)
 
 
-def build_model_path(model_id: ModelId) -> Path:
-    found = store.find_complete(model_id)
+def build_model_path(model_id: ModelId, shard: ShardMetadata | None = None) -> Path:
+    found = store.find_complete(model_id, shard=shard)
     return found if found is not None else store.default_dir() / model_id.normalize()
 
 
