@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import os
 import time
+from collections.abc import AsyncIterator, Callable, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -28,7 +30,8 @@ from anyio import BrokenResourceError, ClosedResourceError, to_thread
 from loguru import logger
 
 from exo.download import shard_files, store, transfer
-from exo.download.hub import Hub, PermanentError, RevisionGoneError
+from exo.download.hub import Hub, PermanentError, RevisionGoneError, Source
+from exo.download.peers import Peer, PeerHub
 from exo.download.store import NotEnoughSpaceError
 from exo.download.transfer import (
     DownloadSettings,
@@ -95,6 +98,8 @@ class DownloadCoordinator:
     download_command_receiver: Receiver[ForwarderDownloadCommand]
     event_sender: Sender[Event]
     offline: bool = False
+    # The other nodes of the cluster to ask for a model's files before the Hub, best first
+    peers: Callable[[ModelId], Sequence[Peer]] | None = None
 
     _models: dict[ModelId, _Model] = field(init=False, default_factory=dict)
     _locks: Locks = field(init=False, default_factory=Locks)
@@ -294,11 +299,14 @@ class DownloadCoordinator:
         settings = self.settings
         card, progress = model.shard.model_card, running.progress
         for attempt in (1, 2):
-            async with Hub.connect(
-                connect_timeout=settings.connect_timeout,
-                idle_timeout=settings.idle_timeout,
-                metadata_timeout=settings.metadata_timeout,
-            ) as hub:
+            async with (
+                Hub.connect(
+                    connect_timeout=settings.connect_timeout,
+                    idle_timeout=settings.idle_timeout,
+                    metadata_timeout=settings.metadata_timeout,
+                ) as huggingface,
+                self._source(huggingface, card.model_id) as hub,
+            ):
                 try:
                     parts = await transfer.retrying(
                         lambda: transfer.plan(
@@ -327,6 +335,16 @@ class DownloadCoordinator:
                             await to_thread.run_sync(store.forget_manifest, directory)
                     progress.reset()
         raise AssertionError("unreachable")
+
+    @asynccontextmanager
+    async def _source(self, hub: Hub, model_id: ModelId) -> AsyncIterator[Source]:
+        """Where a download gets its files: the cluster's other nodes, then the Hub"""
+        peers = self.peers
+        if peers is None:
+            yield hub
+            return
+        async with PeerHub.connect(hub, lambda: peers(model_id)) as peer_hub:
+            yield peer_hub
 
     def _reserved(self, excluding: _Model, repo: ModelId) -> dict[Path, int]:
         """Bytes other running downloads still need, by models dir; a repo dir two
