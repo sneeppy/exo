@@ -35,10 +35,10 @@ from loguru import logger
 
 from exo.download import shard_files, store
 from exo.download.hub import (
-    Hub,
     PermanentError,
     RateLimitedError,
     RepoFile,
+    Source,
     TransientError,
     chunks,
     is_safe_path,
@@ -214,7 +214,7 @@ def parts_of(card: ModelCard) -> list[tuple[ModelId, tuple[str, ...] | None]]:
 
 
 async def plan(
-    hub: Hub,
+    hub: Source,
     card: ModelCard,
     progress: Progress,
     locks: Locks,
@@ -225,8 +225,8 @@ async def plan(
 ) -> list[Part]:
     """Pin each repo of the model to a commit and pick where it goes.
 
-    A repo with a manifest resumes its commit and files; otherwise ``main`` is
-    resolved now. The dir is chosen, and its space reserved, under ``locks.space``
+    A repo with a manifest resumes its commit and files; otherwise it takes those
+    another node of the cluster downloads, or ``main`` is resolved now. The dir is chosen, and its space reserved, under ``locks.space``
     (``reserved(repo)`` is what other downloads still need, by models dir, not
     counting this repo), and the manifest is written there before any file is
     fetched.
@@ -244,14 +244,7 @@ async def plan(
         if existing is not None:
             commit, files = existing[1].commit, existing[1].files
         else:
-            commit = await hub.resolve_commit(repo)
-            files = store.wanted_files(
-                await hub.list_files(repo, commit),
-                image_model=store.is_image_model(card),
-                only=only,
-            )
-            if not files:
-                raise PermanentError(f"{repo} has no files to download.")
+            commit, files = await _commit_and_files(hub, card, repo, only)
         if unsafe := next((f.path for f in files if not is_safe_path(f.path)), None):
             raise PermanentError(f"{repo} lists a file exo won't write: {unsafe!r}.")
         manifest = Manifest(repo=str(repo), commit=commit, files=files)
@@ -272,7 +265,11 @@ async def plan(
                     else:
                         async with locks.space:
                             index_root, _ = await _io(
-                                locks, store.choose_root, repo, idx_files, reserved(repo)
+                                locks,
+                                store.choose_root,
+                                repo,
+                                idx_files,
+                                reserved(repo),
                             )
                             index_dir = index_root / repo.normalize()
                 index_part = Part(
@@ -318,6 +315,26 @@ async def plan(
     return result
 
 
+async def _commit_and_files(
+    hub: Source, card: ModelCard, repo: ModelId, only: tuple[str, ...] | None
+) -> tuple[str, list[RepoFile]]:
+    """The commit to pin and the files to fetch: those another node of the cluster
+    downloads, so every node fetches the same commit; else ``main``'s on the Hub."""
+    image_model = store.is_image_model(card)
+    if (adopted := await hub.peer_manifest(repo)) is not None:
+        commit, listed = adopted
+        files = store.wanted_files(listed, image_model=image_model, only=only)
+        if files:
+            return commit, files
+    commit = await hub.resolve_commit(repo)
+    files = store.wanted_files(
+        await hub.list_files(repo, commit), image_model=image_model, only=only
+    )
+    if not files:
+        raise PermanentError(f"{repo} has no files to download.")
+    return commit, files
+
+
 def _all_files_present(model_dir: Path, files: list[RepoFile]) -> bool:
     return all(store.file_size(model_dir / f.path) == f.size for f in files)
 
@@ -348,7 +365,7 @@ def _present(model_dir: Path, files: list[RepoFile]) -> list[int]:
 
 
 async def download(
-    hub: Hub,
+    hub: Source,
     parts: list[Part],
     progress: Progress,
     settings: DownloadSettings,
@@ -498,7 +515,7 @@ class _StartOverError(Exception):
 
 
 async def fetch_file(
-    hub: Hub,
+    hub: Source,
     part: Part,
     file: RepoFile,
     progress: Progress,
@@ -535,7 +552,8 @@ async def fetch_file(
                         await _io(locks, _rename, partial_path, final, file)
                     return
                 except _MismatchError:
-                    if not state.inherited:
+                    # a bad copy from another node isn't counted: that node isn't asked again
+                    if not hub.distrust(part.repo, file.path) and not state.inherited:
                         state.mismatches += 1
                     logger.warning(
                         f"{part.repo}/{file.path} failed its hash check"
@@ -561,7 +579,7 @@ async def fetch_file(
 
 
 async def _fetch_once(
-    hub: Hub,
+    hub: Source,
     part: Part,
     state: FileState,
     partial_path: Path,
@@ -594,7 +612,7 @@ async def _fetch_once(
                 if response.status == 416:
                     if offset == 0:
                         raise PermanentError(
-                            f"Hugging Face won't send {file.path} (416)."
+                            f"The server won't send {file.path} (416)."
                         )
                     raise _StartOverError()
                 if response.status == 200 and offset > 0:
@@ -608,9 +626,7 @@ async def _fetch_once(
                     response.headers.get("Content-Range", ""), offset
                 ):
                     if offset == 0:
-                        raise TransientError(
-                            "Hugging Face sent the wrong part of a file"
-                        )
+                        raise TransientError("The server sent the wrong part of a file")
                     raise _StartOverError()
                 async with aclosing(chunks(response, settings.chunk_size)) as body:
                     async for chunk in body:

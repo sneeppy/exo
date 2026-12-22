@@ -24,6 +24,7 @@ from exo.api.cluster_routes import ClusterRoutesServer
 from exo.api.listening_socket import ApiPortInUseError, listen_on_api_port
 from exo.api.main import API
 from exo.download.coordinator import DownloadCoordinator
+from exo.download.peers import cluster_peers
 from exo.download.transfer import DownloadSettings
 from exo.master.main import Master
 from exo.routing.event_router import EventRouter
@@ -222,6 +223,17 @@ class Node:
 
         # Every node keeps the deployments it has seen, for each new master
         state_view = worker or api
+
+        # Downloads ask the other nodes for a model's files before Hugging Face
+        if download_coordinator is not None and state_view is not None:
+            peer_view = state_view
+            download_coordinator.peers = lambda model_id: cluster_peers(
+                peer_view.state,
+                node_id,
+                model_id,
+                args.api_port,
+                membership.is_reachable,
+            )
         deployment_keeper = DeploymentKeeper(
             EXO_DEPLOYMENTS_FILE,
             state=(lambda: state_view.state)

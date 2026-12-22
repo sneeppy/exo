@@ -229,12 +229,28 @@ _ADDRESS_PRIORITY: Final = {
     "thunderbolt": 4,
 }
 
+# For moving model files, as for a ring: the fastest link first
+BULK_ADDRESS_PRIORITY: Final = {
+    "thunderbolt": 0,
+    "maybe_ethernet": 1,
+    "ethernet": 2,
+    "wifi": 3,
+    "unknown": 4,
+}
 
-def node_urls(state: State, source: NodeId, sink: NodeId, api_port: int) -> list[str]:
+
+def node_urls(
+    state: State,
+    source: NodeId,
+    sink: NodeId,
+    api_port: int,
+    priority: Mapping[str, int] = _ADDRESS_PRIORITY,
+) -> list[str]:
     """Base URLs at which `source` can try to reach `sink`'s API, best first: the addresses
-    source has verified (its reachability probe of sink's API), then sink's other addresses.
-    IPv4 only: the API listens on IPv4 (exo.api.listening_socket). Every node of a cluster
-    serves its API on the same port, as the reachability probe assumes."""
+    source has verified (its reachability probe of sink's API), then sink's other addresses,
+    each in `priority` order of their interface types. IPv4 only: the API listens on IPv4
+    (exo.api.listening_socket). Every node of a cluster serves its API on the same port, as
+    the reachability probe assumes."""
     interfaces = state.node_network.get(sink)
     types = (
         {iface.ip_address: iface.interface_type for iface in interfaces.interfaces}
@@ -245,7 +261,7 @@ def node_urls(state: State, source: NodeId, sink: NodeId, api_port: int) -> list
     others = [address for address in types if address not in verified]
 
     def rank(address: str) -> int:
-        return _ADDRESS_PRIORITY.get(types.get(address, "unknown"), 2)
+        return priority.get(types.get(address, "unknown"), priority.get("unknown", 2))
 
     def usable(address: str) -> bool:
         return _is_ipv4(address) and not _is_loopback(address)
