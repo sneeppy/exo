@@ -8,12 +8,13 @@ from typing import Literal
 import aiohttp
 from anyio import to_thread
 
-from exo.download import store, transfer
+from exo.download import shard_files, store, transfer
 from exo.download.hub import Hub, NotFoundError, new_session, proxy_for
 from exo.download.store import Manifest
 from exo.download.transfer import DownloadSettings, Locks, Part, Progress
 from exo.shared.models.model_cards import ModelCard
 from exo.shared.types.common import ModelId
+from exo.shared.types.memory import Memory
 from exo.shared.types.worker.shards import ShardMetadata
 
 
@@ -28,6 +29,18 @@ def resolve_existing_model(
 
 def is_read_only_model_dir(model_dir: Path) -> bool:
     return store.is_read_only(model_dir)
+
+
+def downloaded_total(model_dir: Path, shard: ShardMetadata) -> Memory:
+    """Bytes of the files a partial pipeline ``shard`` needs in ``model_dir``; the card's
+    size for any other shard or without a manifest."""
+    if not shard_files.is_partial(shard):
+        return shard.model_card.storage_size
+    manifest = store.read_manifest(model_dir)
+    if manifest is None:
+        return shard.model_card.storage_size
+    files = shard_files.needed_files(model_dir, manifest.files, shard)
+    return Memory.from_bytes(sum(f.size for f in files))
 
 
 def build_model_path(model_id: ModelId, shard: ShardMetadata | None = None) -> Path:

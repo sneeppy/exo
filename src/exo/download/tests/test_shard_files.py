@@ -7,8 +7,10 @@ from pathlib import Path
 
 import pytest
 
-from exo.download import shard_files
+from exo.download import shard_files, store
+from exo.download.download_utils import downloaded_total
 from exo.download.hub import RepoFile
+from exo.download.store import Manifest
 from exo.shared.models.model_cards import ModelCard, ModelTask
 from exo.shared.types.common import ModelId
 from exo.shared.types.memory import Memory
@@ -192,6 +194,22 @@ class TestNeededFiles:
         assert not shard_files.is_partial(tensor)
         assert shard_files.needed_files(tmp_path, files, whole) == files
         assert shard_files.needed_files(tmp_path, files, tensor) == files
+
+    def test_downloaded_total_counts_only_the_shards_files(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        files = self._setup_dir(tmp_path)
+        store.write_manifest(
+            tmp_path, Manifest(repo="fake-org/tiny", commit="c" * 40, files=files)
+        )
+        shard = _pipeline_shard(0, 2, n_layers=4)
+
+        monkeypatch.delenv("EXO_PER_NODE_DOWNLOAD", raising=False)
+        assert downloaded_total(tmp_path, shard) == shard.model_card.storage_size
+
+        monkeypatch.setenv("EXO_PER_NODE_DOWNLOAD", "1")
+        # config 10 + index 50 + s1 100 + s2 100 + unindexed 80
+        assert downloaded_total(tmp_path, shard) == Memory.from_bytes(340)
 
     def test_missing_index_falls_back_to_all_files(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
