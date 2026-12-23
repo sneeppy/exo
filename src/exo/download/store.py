@@ -21,7 +21,7 @@ from pathlib import Path
 from loguru import logger
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
-from exo.download import shard_files
+from exo.download import shard_files, slices
 from exo.download.hub import RepoFile
 from exo.shared.constants import (
     EXO_DEFAULT_MODELS_DIR,
@@ -148,7 +148,9 @@ def is_complete(
 
     With a manifest: for a full download it says so, and every listed file has its
     listed size (files are only renamed into place after their hash matched); for a
-    partial pipeline shard, every file needed by that shard has its listed size.
+    partial pipeline shard, every file needed by that shard has its listed size. For a tensor
+    shard whose node keeps only its part of the files, that part is all here; a whole copy
+    does only where no part can be made of it.
     Without one (older exo, copied by hand, read-only dirs) older exo's local rule
     applies: a safetensors index and every weight file it names (or those needed by
     ``shard``); for a separate vision weights repo, which older exo fetched without
@@ -156,6 +158,14 @@ def is_complete(
     """
     manifest = read_manifest(model_dir)
     if manifest is not None:
+        part = slices.layout_of(shard)
+        if part is not None:
+            if slices.is_complete(model_dir, manifest.commit, manifest.files, part):
+                return True
+            if not is_read_only(model_dir) and slices.can_slice(
+                model_dir, manifest.files, part
+            ):
+                return False
         if shard_files.is_partial(shard):
             files = shard_files.needed_files(model_dir, manifest.files, shard)
             return all(file_size(model_dir / f.path) == f.size for f in files)
@@ -245,6 +255,19 @@ def _old_file_list(repo: ModelId) -> list[tuple[str, int | None]] | None:
     except (OSError, ValidationError):
         return None
     return [(e.path, e.size) for e in entries if e.type == "file"]
+
+
+def shard_bytes_here(
+    model_dir: Path, manifest: Manifest, shard: ShardMetadata
+) -> tuple[int, int]:
+    """(bytes there, bytes in all) of the files ``shard`` needs in ``model_dir``."""
+    part = slices.layout_of(shard)
+    if part is not None and not is_read_only(model_dir):
+        sliced = slices.bytes_here(model_dir, manifest.commit, manifest.files, part)
+        if sliced is not None:
+            return sliced
+    files = shard_files.needed_files(model_dir, manifest.files, shard)
+    return sum(present_bytes(model_dir, f) for f in files), sum(f.size for f in files)
 
 
 def find_complete(

@@ -25,8 +25,12 @@ from fastapi.responses import (
 from loguru import logger
 
 from exo.api.listening_socket import serve_on_socket
-from exo.download import peers
-from exo.download.peers import MODEL_FILE_PATH, MODEL_MANIFEST_PATH
+from exo.download import peers, slice_transfer
+from exo.download.peers import (
+    MODEL_FILE_PATH,
+    MODEL_MANIFEST_PATH,
+    MODEL_SLICE_PATH,
+)
 from exo.shared.serving import is_member_address
 from exo.shared.types.common import CommandId, ModelId, NodeId
 from exo.shared.types.serving import Delivery, ServeRequest, serve_frames
@@ -64,6 +68,7 @@ class ClusterRoutes:
         app.get(SERVING_PATH, response_model=None)(self.serving)
         app.get(MODEL_FILE_PATH, response_model=None)(self.model_file)
         app.get(MODEL_MANIFEST_PATH, response_model=None)(self.model_manifest)
+        app.get(MODEL_SLICE_PATH, response_model=None)(self.model_slice)
 
     def _member_only(self, request: Request) -> JSONResponse | None:
         """403 unless the caller is a node of the cluster: these routes hand tasks straight to
@@ -154,6 +159,40 @@ class ClusterRoutes:
                 status_code=404, content={"detail": "This device hasn't that file"}
             )
         return FileResponse(found, media_type="application/octet-stream")
+
+    async def model_slice(
+        self,
+        request: Request,
+        repo: str,
+        commit: str,
+        path: str,
+        family: str,
+        version: int,
+        units: str,
+        rank: int,
+    ) -> Response:
+        """One tensor parallel rank's part of a weight file this node holds"""
+        if (refusal := self._member_only(request)) is not None:
+            return refusal
+        part = slice_transfer.parse_request(path, family, version, units, rank)
+        found = None
+        if part is not None:
+            try:
+                found = await to_thread.run_sync(
+                    slice_transfer.local_cutting, ModelId(repo), commit, path, part
+                )
+            except (OSError, ValueError):
+                found = None
+        if found is None:
+            return JSONResponse(
+                status_code=404, content={"detail": "This device hasn't that file"}
+            )
+        source, cutting = found
+        return StreamingResponse(
+            slice_transfer.frames(source, cutting),
+            media_type="application/octet-stream",
+            headers={"X-Slice-Size": str(cutting.size)},
+        )
 
     async def model_manifest(self, request: Request, repo: str) -> Response:
         """The commit and files this node downloads of a model, for another node's"""

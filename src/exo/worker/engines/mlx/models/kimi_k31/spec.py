@@ -1,3 +1,4 @@
+from exo.worker.engines.mlx.models.kimi_k31.slicing import TENSOR_SLICES
 from exo.worker.engines.mlx.models.spec import EosRule, FamilySpec, PlacementRules
 
 SPEC = FamilySpec(
@@ -15,6 +16,7 @@ SPEC = FamilySpec(
         # K3.1 Pro's 1453 GB, rounded up.
         tensor_parallel_replicated_fraction=0.012,
     ),
+    tensor_slices=TENSOR_SLICES,
     # 163586 = <|end_of_msg|>, 163585 = [EOS]
     eos_rules=(EosRule(("kimi-k3.1", "kimi-k31"), (163586, 163585)),),
 )

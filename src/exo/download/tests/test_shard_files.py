@@ -12,6 +12,7 @@ from exo.download.download_utils import downloaded_total
 from exo.download.hub import RepoFile
 from exo.download.store import Manifest
 from exo.shared.models.model_cards import ModelCard, ModelTask
+from exo.shared.types.backends import Backend
 from exo.shared.types.common import ModelId
 from exo.shared.types.memory import Memory
 from exo.shared.types.worker.shards import (
@@ -29,6 +30,7 @@ def _card(n_layers: int = 4) -> ModelCard:
         hidden_size=64,
         supports_tensor=True,
         tasks=[ModelTask.TextGeneration],
+        backends=[Backend.MlxMetal],
     )
 
 
@@ -44,7 +46,7 @@ def _pipeline_shard(start: int, end: int, n_layers: int = 4) -> PipelineShardMet
 
 
 def _repo_file(path: str, size: int = 100) -> RepoFile:
-    return RepoFile(path=path, size=size, sha256="a" * 64, git_sha1=None)
+    return RepoFile(path=path, size=size, sha256="a" * 64)
 
 
 class TestLayerOf:

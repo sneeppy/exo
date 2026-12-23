@@ -8,7 +8,7 @@ from typing import Literal
 import aiohttp
 from anyio import to_thread
 
-from exo.download import shard_files, store, transfer
+from exo.download import shard_files, slices, store, transfer
 from exo.download.hub import Hub, NotFoundError, new_session, proxy_for
 from exo.download.store import Manifest
 from exo.download.transfer import DownloadSettings, Locks, Part, Progress
@@ -32,20 +32,37 @@ def is_read_only_model_dir(model_dir: Path) -> bool:
 
 
 def downloaded_total(model_dir: Path, shard: ShardMetadata) -> Memory:
-    """Bytes of the files a partial pipeline ``shard`` needs in ``model_dir``; the card's
-    size for any other shard or without a manifest."""
-    if not shard_files.is_partial(shard):
+    """Bytes of the files a partial pipeline ``shard``, or a tensor one with its part of the
+    files, needs in ``model_dir``; the card's size for any other shard or without a manifest."""
+    if not shard_files.is_partial(shard) and slices.layout_of(shard) is None:
         return shard.model_card.storage_size
     manifest = store.read_manifest(model_dir)
     if manifest is None:
         return shard.model_card.storage_size
-    files = shard_files.needed_files(model_dir, manifest.files, shard)
-    return Memory.from_bytes(sum(f.size for f in files))
+    _, total = store.shard_bytes_here(model_dir, manifest, shard)
+    return Memory.from_bytes(total)
 
 
 def build_model_path(model_id: ModelId, shard: ShardMetadata | None = None) -> Path:
+    """Where to load the model from: for a tensor shard whose node keeps only its part of the
+    files, the dir of that part."""
     found = store.find_complete(model_id, shard=shard)
-    return found if found is not None else store.default_dir() / model_id.normalize()
+    if found is None:
+        # What a node keeps of a model it runs a part of (its configs, a vision tower) is
+        # also read without a shard, and needn't be in the default dir
+        return next(
+            (d for d in store.candidates(model_id) if store.read_manifest(d)),
+            store.default_dir() / model_id.normalize(),
+        )
+    part = slices.layout_of(shard)
+    manifest = store.read_manifest(found) if part is not None else None
+    if (
+        part is not None
+        and manifest is not None
+        and slices.is_complete(found, manifest.commit, manifest.files, part)
+    ):
+        return slices.slices_dir(found, manifest.commit, part)
+    return found
 
 
 async def resolve_model_dir(model_id: ModelId) -> Path:

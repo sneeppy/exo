@@ -490,7 +490,7 @@ async def test_pipeline_shard_downloads_only_its_files(
         assert SHARD1 in on_disk
         assert SHARD2 not in on_disk
         expected_total = sum(
-            len(data) for path, data in repo.files.items() if path != SHARD2
+            len(data) for path, data in expected_files(repo).items() if path != SHARD2
         )
         assert completed.total.in_bytes == expected_total
         manifest = store.read_manifest(Path(completed.model_directory))
