@@ -1,4 +1,4 @@
-from collections.abc import Generator, Mapping
+from collections.abc import Generator, Mapping, Sequence
 
 from loguru import logger
 
@@ -16,6 +16,8 @@ from exo.shared.types.worker.shards import (
     ShardMetadata,
     TensorShardMetadata,
 )
+from exo.worker.engines.mlx.models.spec import PlacementRules
+from exo.worker.engines.mlx.models.spec_registry import placement_rules_for_model_type
 
 
 def filter_cycles_by_memory(
@@ -240,12 +242,76 @@ def _get_shard_assignments_for_pure_pipeline(
     )
 
 
+# Kept free on each node when a model is split by memory: the KV cache, activations, and the
+# layer being loaded, which is read whole before it is cut to the node's part.
+TENSOR_UNITS_HEADROOM = 0.08
+
+
+def tensor_replicated_bytes(model_card: ModelCard, rules: PlacementRules) -> int:
+    """The part of the model that every node holds whole when it is split by units."""
+    return int(
+        model_card.resident_size.in_bytes * rules.tensor_parallel_replicated_fraction
+    )
+
+
+def tensor_unit_caps(
+    model_card: ModelCard,
+    rules: PlacementRules,
+    node_memory: Mapping[NodeId, MemoryUsage],
+) -> dict[NodeId, int]:
+    """How many of the family's tensor parallel units each node has memory for."""
+    units = rules.tensor_parallel_units
+    assert units is not None
+    replicated = tensor_replicated_bytes(model_card, rules)
+    split = max(model_card.resident_size.in_bytes - replicated, 1)
+    caps: dict[NodeId, int] = {}
+    for node_id, usage in node_memory.items():
+        usable = int(usage.ram_available.in_bytes * (1 - TENSOR_UNITS_HEADROOM))
+        caps[node_id] = min(units, max(0, (usable - replicated) * units // split))
+    return caps
+
+
+def tensor_units_fit(total: int, caps: Sequence[int]) -> bool:
+    """Whether nodes with these caps can hold all units, with at least one unit each."""
+    return len(caps) <= total <= sum(caps) and all(cap >= 1 for cap in caps)
+
+
+def allocate_tensor_units(total: int, caps: Sequence[int]) -> list[int]:
+    """Split ``total`` units between nodes that can hold ``caps`` units each.
+
+    As evenly as the caps allow, not in proportion to them: every rank waits for the one with
+    the most units at each layer, so a node takes more than an equal share only for units the
+    others have no memory for.
+    """
+    if not tensor_units_fit(total, caps):
+        raise ValueError(
+            f"Cannot split {total} units between nodes that can hold {list(caps)}"
+        )
+    result = [0] * len(caps)
+    for _ in range(total):
+        # The node with the fewest units that has room; of those, the one with the most room
+        node = min(
+            (i for i in range(len(caps)) if result[i] < caps[i]),
+            key=lambda i: (result[i], -caps[i], i),
+        )
+        result[node] += 1
+    return result
+
+
 def get_shard_assignments_for_tensor_parallel(
     model_card: ModelCard,
     cycle: Cycle,
-):
+    node_memory: Mapping[NodeId, MemoryUsage],
+) -> ShardAssignments:
     total_layers = model_card.n_layers
     world_size = len(cycle)
+    rules = placement_rules_for_model_type(model_card.model_type)
+    units: list[int] | None = None
+    if rules.tensor_parallel_units is not None:
+        caps = tensor_unit_caps(model_card, rules, node_memory)
+        units = allocate_tensor_units(
+            rules.tensor_parallel_units, [caps[node_id] for node_id in cycle]
+        )
     runner_to_shard: dict[RunnerId, ShardMetadata] = {}
     node_to_runner: dict[NodeId, RunnerId] = {}
 
@@ -257,6 +323,7 @@ def get_shard_assignments_for_tensor_parallel(
             start_layer=0,
             end_layer=total_layers,
             n_layers=total_layers,
+            units=units,
         )
 
         runner_id = RunnerId()
@@ -290,6 +357,7 @@ def get_shard_assignments(
             return get_shard_assignments_for_tensor_parallel(
                 model_card=model_card,
                 cycle=cycle,
+                node_memory=node_memory,
             )
 
 

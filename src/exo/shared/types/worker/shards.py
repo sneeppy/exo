@@ -77,7 +77,11 @@ class CfgShardMetadata(BaseShardMetadata):
 
 @final
 class TensorShardMetadata(BaseShardMetadata):
-    pass
+    """Tensor parallelism shard meta: every rank runs all layers on a part of each."""
+
+    # How many units of the model each rank holds, by device_rank (see
+    # PlacementRules.tensor_parallel_units); None when every rank holds an equal share.
+    units: list[int] | None = None
 
 
 ShardMetadata: TypeAlias = (

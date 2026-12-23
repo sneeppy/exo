@@ -46,6 +46,12 @@ class PlacementRules:
     # Numbers the node count must divide for tensor parallelism, beyond hidden_size and the
     # KV heads: e.g. attention head groups the family's strategy splits whole.
     tensor_parallel_divides: tuple[int, ...] = ()
+    # How many equal parts the family's strategy can cut every split dimension into. Set, the
+    # nodes get whole numbers of these units by the memory they have, instead of an equal
+    # share each, and the divisibility rules above don't apply.
+    tensor_parallel_units: int | None = None
+    # With units: the fraction of the model's weights every node keeps a full copy of.
+    tensor_parallel_replicated_fraction: float = 0.0
     # Set when pipeline parallelism across more than one node isn't supported: the error
     # given when no single node can hold the model.
     multi_node_pipeline_error: str | None = None
