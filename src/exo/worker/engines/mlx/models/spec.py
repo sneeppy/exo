@@ -4,6 +4,7 @@ Pure Python: the master runs without MLX (the ``mlx-none`` extra), so nothing he
 nothing in any family's ``spec.py``, may import mlx, mlx-lm or mlx-vlm.
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import final
 
@@ -61,6 +62,31 @@ class PlacementRules:
 
 @final
 @dataclass(frozen=True)
+class SliceRule:
+    """How a tensor of a checkpoint is split between tensor parallel ranks: along ``axis``
+    (None: every rank holds it whole), in each of ``segments`` equal parts of it, e.g. of q, k
+    and v in a fused projection."""
+
+    axis: int | None
+    segments: int = 1
+
+
+WHOLE = SliceRule(axis=None)
+
+
+@final
+@dataclass(frozen=True)
+class TensorSlices:
+    """The rules for a family's checkpoints, by the tensors' names in the files."""
+
+    # Raised when a rule changes: parts cut by other rules are cut again
+    version: int
+    # None for a tensor the family doesn't know: a checkpoint with one isn't sliced
+    rule: Callable[[str], SliceRule | None]
+
+
+@final
+@dataclass(frozen=True)
 class FamilySpec:
     # The family's folder under exo/worker/engines/mlx/models/.
     name: str
@@ -70,6 +96,9 @@ class FamilySpec:
     # supports_tensor = true.
     tensor_parallel_architectures: frozenset[str] = frozenset()
     placement: PlacementRules = PlacementRules()
+    # With placement.tensor_parallel_units: how to cut a rank's part out of the weight files,
+    # so that a node needn't hold them whole (exo.download.slices). None: it holds them.
+    tensor_slices: TensorSlices | None = None
     eos_rules: tuple[EosRule, ...] = ()
     added_eos_tokens: tuple[AddedEosTokens, ...] = ()
     # mlx-vlm module to load the vision tower from, for vision model_types whose module

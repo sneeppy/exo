@@ -8,6 +8,7 @@ from typing import Sequence
 from exo.master.placement_utils import (
     TENSOR_UNITS_HEADROOM,
     Cycle,
+    earlier_tensor_units,
     filter_cycles_by_memory,
     get_mlx_jaccl_coordinators,
     get_mlx_jaccl_devices_matrix,
@@ -560,6 +561,22 @@ def place_instance(
         ),
     )
 
+    tensor_units: list[int] | None = None
+    if (
+        request.sharding == Sharding.Tensor
+        and placement_rules.tensor_parallel_units is not None
+        and (
+            earlier := earlier_tensor_units(
+                request.model_card.model_id,
+                candidate_cycles,
+                tensor_unit_caps(request.model_card, placement_rules, node_memory),
+                resolved_download_status,
+            )
+        )
+    ):
+        # The nodes have their parts of the files cut for this split already
+        selected_cycle, tensor_units = earlier
+
     # Single-node: force Pipeline/Ring (Tensor and Jaccl require multi-node)
     if len(selected_cycle) == 1:
         request = request.model_copy(
@@ -570,7 +587,11 @@ def place_instance(
         )
 
     shard_assignments = get_shard_assignments(
-        request.model_card, selected_cycle, request.sharding, node_memory
+        request.model_card,
+        selected_cycle,
+        request.sharding,
+        node_memory,
+        tensor_units,
     )
 
     cycle_digraph: Topology = topology.get_subgraph_from_nodes(selected_cycle.node_ids)

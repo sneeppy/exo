@@ -33,7 +33,7 @@ import anyio
 from anyio import to_thread
 from loguru import logger
 
-from exo.download import shard_files, store
+from exo.download import shard_files, slices, store
 from exo.download.hub import (
     PermanentError,
     RateLimitedError,
@@ -72,6 +72,10 @@ class DownloadSettings:
     progress_interval: float = 1.0
     rescan_interval: float = 60.0
     chunk_size: int = 1 << 20
+    # Parts of files for tensor parallelism: how often to ask the other nodes for one none
+    # has yet, and for how long when the node that keeps the file isn't downloading it.
+    slice_poll_interval: float = 2.0
+    slice_patience: float = 60.0
 
 
 class IntegrityError(PermanentError):
@@ -233,7 +237,9 @@ async def plan(
 
     When ``shard`` is a partial pipeline shard (and ``EXO_PER_NODE_DOWNLOAD`` is
     enabled), the safetensors index is fetched first so only the weight files
-    needed for that shard's layers are selected for download and space checks.
+    needed for that shard's layers are selected for download and space checks. Of a tensor
+    shard whose node keeps only its part of the files, the files it keeps whole are
+    (exo.download.slices); making the part comes after (exo.download.slice_transfer).
     """
     progress.reset()
     result: list[Part] = []
@@ -254,7 +260,12 @@ async def plan(
         selected: list[RepoFile] = files
         index_dir: Path | None = None
         idx_files: list[RepoFile] = []
-        if repo == card.model_id and check_index and shard_files.is_partial(shard):
+        part = slices.layout_of(shard)
+        if (
+            repo == card.model_id
+            and check_index
+            and (shard_files.is_partial(shard) or part is not None)
+        ):
             idx_files = shard_files.index_files(files)
             if idx_files:
                 with _disk_errors(repo):
@@ -286,9 +297,13 @@ async def plan(
                             locks,
                         )
                 with _disk_errors(repo):
-                    selected = await _io(
-                        locks, shard_files.needed_files, index_dir, files, shard
-                    )
+                    if part is None:
+                        selected = await _io(
+                            locks, shard_files.needed_files, index_dir, files, shard
+                        )
+                    else:
+                        kept = await _io(locks, slices.sources, index_dir, files, part)
+                        selected = files if kept is None else kept
 
         with _disk_errors(repo):
             async with locks.space:
@@ -404,7 +419,7 @@ async def download(
             for part in parts:
                 group.start_soon(whole, part)
     except BaseExceptionGroup as group_error:
-        raise _first_error(group_error) from None
+        raise first_error(group_error) from None
 
 
 async def retrying[T](
@@ -459,10 +474,10 @@ async def retrying[T](
         await anyio.sleep(wait * random.uniform(0.8, 1.2))
 
 
-def _first_error(group_error: BaseExceptionGroup[BaseException]) -> BaseException:
+def first_error(group_error: BaseExceptionGroup[BaseException]) -> BaseException:
     for error in group_error.exceptions:
         if isinstance(error, BaseExceptionGroup):
-            return _first_error(error)  # pyright: ignore[reportUnknownArgumentType]
+            return first_error(error)  # pyright: ignore[reportUnknownArgumentType]
         if not isinstance(error, anyio.get_cancelled_exc_class()):
             return error
     return group_error.exceptions[0]

@@ -9,19 +9,26 @@ import json
 import multiprocessing as mp
 import os
 import tempfile
+from pathlib import Path
 from typing import Any, cast
 
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 import pytest
+from mlx.utils import tree_flatten
 from mlx_lm.models.kimi_k3 import KimiK3DeltaAttention
 from mlx_lm.models.switch_layers import SwitchLinear
 
+from exo.download import slices
 from exo.shared.types.worker.runner_response import ModelLoadingResponse
 from exo.worker.engines.mlx.auto_parallel import tensor_auto_parallel
 from exo.worker.engines.mlx.models.kimi_k31.model import Model, ModelArgs
+from exo.worker.engines.mlx.models.kimi_k31.sharding import (
+    _slice_layer,  # pyright: ignore[reportPrivateUsage]
+)
 from exo.worker.engines.mlx.sharding.uneven import slice_in, slice_out, unit_range
+from exo.worker.engines.mlx.utils_mlx import load_model_checked
 
 _UNITS = [3, 2, 1]
 _HEAD_DIM = 32
@@ -96,6 +103,45 @@ def _model(mode: str | None) -> Model:
     return model
 
 
+def _weights(model: nn.Module) -> dict[str, mx.array]:
+    return dict(cast(list[tuple[str, mx.array]], tree_flatten(model.parameters())))
+
+
+def _save(model: Model, mode: str | None, directory: Path) -> list[str]:
+    """Write the model as a checkpoint of several files; their names."""
+    weights = _weights(model)
+    names = [f"model-0000{i + 1}-of-00003.safetensors" for i in range(3)]
+    weight_map = {key: names[i % 3] for i, key in enumerate(weights)}
+    for name in names:
+        mx.save_safetensors(  # pyright: ignore[reportUnknownMemberType]
+            str(directory / name),
+            {key: weights[key] for key, file in weight_map.items() if file == name},
+            {"format": "mlx"},
+        )
+    (directory / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": weight_map})
+    )
+    config = dict(_CONFIG)
+    if mode == "experts":
+        config["quantization"] = {"group_size": 32, "bits": 4, "mode": "mxfp4"}
+    (directory / "config.json").write_text(json.dumps(config))
+    return names
+
+
+def _cut(source: Path, names: list[str], rank: int, target: Path) -> None:
+    """What a node keeps of the checkpoint: its part of every file, and the configs."""
+    part = slices.layout("kimi_k31", _UNITS, rank)
+    assert part is not None
+    target.mkdir(parents=True)
+    for name in names:
+        cutting = slices.plan_cutting(source / name, part)
+        data = b"".join(slices.cut_blocks(source / name, cutting))
+        assert len(data) == cutting.size
+        (target / name).write_bytes(data)
+    for name in ("model.safetensors.index.json", "config.json"):
+        (target / name).write_bytes((source / name).read_bytes())
+
+
 def _generate(model: nn.Module) -> list[list[float]]:
     """Logits of the last prompt position and of each greedy decode step."""
     cache = cast(Model, model).make_cache()
@@ -114,12 +160,17 @@ def _run_rank(
     rank: int,
     hostfile_path: str,
     result_queue: Any,  # pyright: ignore[reportAny]
+    parts: str | None,
 ) -> None:
     os.environ["MLX_HOSTFILE"] = hostfile_path
     os.environ["MLX_RANK"] = str(rank)
     try:
         group = mx.distributed.init(backend="ring", strict=True)
-        loader = tensor_auto_parallel(_model(mode), group, _UNITS)
+        if parts is None:
+            loader = tensor_auto_parallel(_model(mode), group, _UNITS)
+        else:
+            sliced = load_model_checked(Path(parts) / slices.SLICES_DIR / f"rank{rank}")
+            loader = tensor_auto_parallel(sliced, group, _UNITS, presliced=True)
         while True:
             try:
                 assert isinstance(next(loader), ModelLoadingResponse)
@@ -133,7 +184,9 @@ def _run_rank(
         result_queue.put((rank, False, repr(error)))  # pyright: ignore[reportAny]
 
 
-def _sharded_logits(mode: str | None, base_port: int) -> list[list[float]]:
+def _sharded_logits(
+    mode: str | None, base_port: int, parts: Path | None = None
+) -> list[list[float]]:
     context = mp.get_context("spawn")
     ranks = range(len(_UNITS))
     with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
@@ -143,7 +196,14 @@ def _sharded_logits(mode: str | None, base_port: int) -> list[list[float]]:
         result_queue: Any = context.Queue()
         processes = [
             context.Process(
-                target=_run_rank, args=(mode, rank, hostfile_path, result_queue)
+                target=_run_rank,
+                args=(
+                    mode,
+                    rank,
+                    hostfile_path,
+                    result_queue,
+                    None if parts is None else str(parts),
+                ),
             )
             for rank in ranks
         ]
@@ -174,6 +234,41 @@ def test_an_uneven_split_matches_a_single_device(
 ) -> None:
     single = np.array(_generate(_model(mode)))
     sharded = np.array(_sharded_logits(mode, base_port))
+    np.testing.assert_allclose(sharded, single, rtol=1e-3, atol=1e-3)
+    assert np.array_equal(sharded.argmax(axis=-1), single.argmax(axis=-1))
+
+
+@pytest.mark.parametrize("mode", [None, "experts"])
+def test_parts_cut_from_the_files_are_those_cut_from_the_model(
+    mode: str | None, tmp_path: Path
+) -> None:
+    names = _save(_model(mode), mode, tmp_path)
+    for rank in range(len(_UNITS)):
+        part = tmp_path / f"rank{rank}"
+        _cut(tmp_path, names, rank, part)
+        model = _model(mode)
+        for layer in model.layers:
+            _slice_layer(layer, _UNITS, rank)
+        expected = _weights(model)
+        found: dict[str, mx.array] = {}
+        for name in names:
+            found |= cast(dict[str, mx.array], mx.load(str(part / name)))
+        assert found.keys() == expected.keys()
+        for key, value in expected.items():
+            assert found[key].dtype == value.dtype, key
+            assert found[key].shape == value.shape, key
+            assert mx.array_equal(found[key], value).item(), key
+
+
+@pytest.mark.parametrize("mode,base_port", [(None, 29742), ("experts", 29746)])
+def test_a_model_loaded_from_parts_matches_a_single_device(
+    mode: str | None, base_port: int, tmp_path: Path
+) -> None:
+    names = _save(_model(mode), mode, tmp_path)
+    for rank in range(len(_UNITS)):
+        _cut(tmp_path, names, rank, tmp_path / slices.SLICES_DIR / f"rank{rank}")
+    single = np.array(_generate(_model(mode)))
+    sharded = np.array(_sharded_logits(mode, base_port, tmp_path))
     np.testing.assert_allclose(sharded, single, rtol=1e-3, atol=1e-3)
     assert np.array_equal(sharded.argmax(axis=-1), single.argmax(axis=-1))
 

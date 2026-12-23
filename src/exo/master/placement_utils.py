@@ -4,10 +4,11 @@ from loguru import logger
 
 from exo.shared.models.model_cards import ModelCard
 from exo.shared.topology import Topology
-from exo.shared.types.common import Host, NodeId
+from exo.shared.types.common import Host, ModelId, NodeId
 from exo.shared.types.memory import Memory
 from exo.shared.types.profiling import MemoryUsage, NodeNetworkInfo
 from exo.shared.types.topology import Cycle, RDMAConnection, SocketConnection
+from exo.shared.types.worker.downloads import DownloadProgress
 from exo.shared.types.worker.runners import RunnerId, ShardAssignments
 from exo.shared.types.worker.shards import (
     CfgShardMetadata,
@@ -15,6 +16,7 @@ from exo.shared.types.worker.shards import (
     Sharding,
     ShardMetadata,
     TensorShardMetadata,
+    sliced_units,
 )
 from exo.worker.engines.mlx.models.spec import PlacementRules
 from exo.worker.engines.mlx.models.spec_registry import placement_rules_for_model_type
@@ -298,16 +300,49 @@ def allocate_tensor_units(total: int, caps: Sequence[int]) -> list[int]:
     return result
 
 
+def earlier_tensor_units(
+    model_id: ModelId,
+    cycles: Sequence[Cycle],
+    caps: Mapping[NodeId, int],
+    download_status: Mapping[NodeId, Sequence[DownloadProgress]],
+) -> tuple[Cycle, list[int]] | None:
+    """The order of nodes and their units that the model was split by before, if one of
+    ``cycles`` has these nodes in this order and each still has memory for its units.
+
+    With per-node downloads each node keeps only its part of the files, so a split that
+    followed every small change of free memory would have them all cut again.
+    """
+    ranks: dict[tuple[int, ...], dict[int, NodeId]] = {}
+    for node_id, statuses in download_status.items():
+        for status in statuses:
+            shard = status.shard_metadata
+            if shard.model_card.model_id == model_id and (units := sliced_units(shard)):
+                ranks.setdefault(tuple(units), {})[shard.device_rank] = node_id
+    for units, nodes in ranks.items():
+        if sorted(nodes) != list(range(len(units))):
+            continue
+        order = [nodes[rank] for rank in range(len(units))]
+        if any(caps.get(n, 0) < u for n, u in zip(order, units, strict=True)):
+            continue
+        for cycle in cycles:
+            if len(cycle) != len(order) or order[0] not in cycle.node_ids:
+                continue
+            first = cycle.node_ids.index(order[0])
+            if [*cycle.node_ids[first:], *cycle.node_ids[:first]] == order:
+                return Cycle(node_ids=order), list(units)
+    return None
+
+
 def get_shard_assignments_for_tensor_parallel(
     model_card: ModelCard,
     cycle: Cycle,
     node_memory: Mapping[NodeId, MemoryUsage],
+    units: list[int] | None = None,
 ) -> ShardAssignments:
     total_layers = model_card.n_layers
     world_size = len(cycle)
     rules = placement_rules_for_model_type(model_card.model_type)
-    units: list[int] | None = None
-    if rules.tensor_parallel_units is not None:
+    if units is None and rules.tensor_parallel_units is not None:
         caps = tensor_unit_caps(model_card, rules, node_memory)
         units = allocate_tensor_units(
             rules.tensor_parallel_units, [caps[node_id] for node_id in cycle]
@@ -345,6 +380,7 @@ def get_shard_assignments(
     cycle: Cycle,
     sharding: Sharding,
     node_memory: Mapping[NodeId, MemoryUsage],
+    tensor_units: list[int] | None = None,
 ) -> ShardAssignments:
     match sharding:
         case Sharding.Pipeline:
@@ -358,6 +394,7 @@ def get_shard_assignments(
                 model_card=model_card,
                 cycle=cycle,
                 node_memory=node_memory,
+                units=tensor_units,
             )
 
 

@@ -16,6 +16,7 @@ from exo.shared.types.memory import Memory
 from exo.shared.types.placement import PlacementRequest
 from exo.shared.types.profiling import MemoryUsage
 from exo.shared.types.topology import Connection
+from exo.shared.types.worker.downloads import DownloadCompleted, DownloadProgress
 from exo.shared.types.worker.instances import Instance, InstanceMeta
 from exo.shared.types.worker.shards import Sharding, TensorShardMetadata
 
@@ -35,7 +36,10 @@ def _kimi(size_gb: float = 1453) -> ModelCard:
 
 
 def _place(
-    card: ModelCard, free_gb: Mapping[NodeId, float], min_nodes: int | None = None
+    card: ModelCard,
+    free_gb: Mapping[NodeId, float],
+    min_nodes: int | None = None,
+    downloads: Mapping[NodeId, list[DownloadProgress]] | None = None,
 ) -> Instance:
     """Place on nodes that are all connected to each other."""
     topology = Topology()
@@ -71,6 +75,7 @@ def _place(
         },
         {node: create_node_network() for node in free_gb},
         {node: [Backend.MlxMetal] for node in free_gb},
+        download_status=downloads,
     )
     (instance,) = placed.values()
     return instance
@@ -176,3 +181,71 @@ def test_other_families_are_still_split_equally() -> None:
     for shard in _shards(_place(card, {NodeId(): 64.0, NodeId(): 32.0})).values():
         assert shard.units is None
         assert shard_bytes(shard) == Memory.from_gb(15).in_bytes
+
+
+# --- the split the nodes have their parts of the files for ---------------------------------
+
+
+def _downloaded(instance: Instance) -> dict[NodeId, list[DownloadProgress]]:
+    return {
+        node: [DownloadCompleted(node_id=node, shard_metadata=shard, total=Memory())]
+        for node, shard in _shards(instance).items()
+    }
+
+
+def _split(instance: Instance) -> dict[NodeId, tuple[int, list[int] | None]]:
+    return {n: (s.device_rank, s.units) for n, s in _shards(instance).items()}
+
+
+@pytest.fixture
+def per_node_download(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("EXO_PER_NODE_DOWNLOAD", "1")
+
+
+@pytest.mark.usefixtures("per_node_download")
+def test_the_split_stays_when_free_memory_changes_a_little() -> None:
+    nodes = [NodeId() for _ in range(6)]
+    before = dict(zip(nodes, [490.0, 490.0, 240.0, 240.0, 240.0, 240.0], strict=True))
+    first = _place(_kimi(), before)
+    # The other way round, and one small node could now take a unit more
+    after = {node: before[node] + (20 if i == 5 else 4) for i, node in enumerate(nodes)}
+    after = dict(reversed(after.items()))
+    assert _split(_place(_kimi(), after)) != _split(first)
+    again = _place(_kimi(), after, downloads=_downloaded(first))
+    assert _split(again) == _split(first)
+
+
+@pytest.mark.usefixtures("per_node_download")
+def test_the_split_changes_when_it_no_longer_fits() -> None:
+    nodes = [NodeId() for _ in range(6)]
+    before = dict(zip(nodes, [490.0, 490.0, 240.0, 240.0, 240.0, 240.0], strict=True))
+    first = _place(_kimi(), before)
+    after = {**before, nodes[2]: 222.0}
+    again = _shards(_place(_kimi(), after, downloads=_downloaded(first)))
+    units = again[nodes[2]].units
+    assert units is not None and sum(units) == 96
+    assert units[again[nodes[2]].device_rank] < 13
+    assert all(
+        shard_bytes(s) < Memory.from_gb(after[n]).in_bytes for n, s in again.items()
+    )
+
+
+@pytest.mark.usefixtures("per_node_download")
+def test_a_split_not_all_of_whose_nodes_are_there_is_not_used_again() -> None:
+    free = {NodeId(): 400.0 for _ in range(6)}
+    downloads = _downloaded(_place(_kimi(), free))
+    gone = next(iter(free))
+    left = {node: 400.0 for node in free if node != gone}
+    for shard in _shards(_place(_kimi(), left, downloads=downloads)).values():
+        assert shard.units is not None and len(shard.units) == 5
+
+
+def test_without_per_node_download_the_split_follows_memory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("EXO_PER_NODE_DOWNLOAD", raising=False)
+    nodes = [NodeId() for _ in range(6)]
+    first = _place(_kimi(), dict.fromkeys(nodes, 400.0))
+    uneven = dict(zip(nodes, [490.0, 490.0, 240.0, 240.0, 240.0, 240.0], strict=True))
+    again = _shards(_place(_kimi(), uneven, downloads=_downloaded(first)))
+    assert all(shard.units != [16] * 6 for shard in again.values())

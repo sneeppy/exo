@@ -83,9 +83,11 @@ def tensor_auto_parallel(
     model: nn.Module,
     group: mx.distributed.Group,
     units: list[int] | None = None,
+    presliced: bool = False,
 ) -> Generator[ModelLoadingResponse, None, nn.Module]:
     """Split every layer between the ranks: equally, or by each rank's ``units`` for a family
-    whose placement rules set ``tensor_parallel_units``."""
+    whose placement rules set ``tensor_parallel_units``. ``presliced``: the model was loaded from
+    this rank's part of the files, so only its layers' settings are left to change."""
     all_to_sharded_linear = partial(
         shard_linear,
         sharding="all-to-sharded",
@@ -141,6 +143,7 @@ def tensor_auto_parallel(
         all_to_sharded_linear_in_place,
         sharded_to_all_linear_in_place,
         units,
+        presliced,
     )
 
     model = yield from tensor_parallel_sharding_strategy.shard_model(model)

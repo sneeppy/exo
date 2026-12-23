@@ -23,6 +23,7 @@ from pydantic import ValidationError
 
 from exo.download import store
 from exo.download.hub import RepoFile, Source, is_safe_path, new_session
+from exo.download.slices import Layout
 from exo.download.store import Manifest
 from exo.shared import serving
 from exo.shared.types.common import ModelId, NodeId
@@ -31,6 +32,7 @@ from exo.shared.types.worker.downloads import DownloadCompleted, DownloadOngoing
 
 MODEL_FILE_PATH: Final = "/_exo/model-file"
 MODEL_MANIFEST_PATH: Final = "/_exo/model-manifest"
+MODEL_SLICE_PATH: Final = "/_exo/model-slice"
 # A node that doesn't answer is skipped for the next one, or for Hugging Face, quickly
 PEER_CONNECT_TIMEOUT: Final = 2.0
 PEER_IDLE_TIMEOUT: Final = 15.0
@@ -147,6 +149,43 @@ class PeerHub:
             connect_timeout=PEER_CONNECT_TIMEOUT, idle_timeout=PEER_IDLE_TIMEOUT
         ) as session:
             yield cls(hub, peers, session)
+
+    def peers(self) -> Sequence[Peer]:
+        return self._peers()
+
+    @asynccontextmanager
+    async def open_slice(
+        self, peer: Peer, repo: ModelId, commit: str, path: str, part: Layout
+    ) -> AsyncIterator[aiohttp.ClientResponse | None]:
+        """``part`` of a weight file, cut by ``peer`` (exo.download.slice_transfer). None if
+        that node hasn't the file, or doesn't answer."""
+        params = {
+            "repo": str(repo),
+            "commit": commit,
+            "path": path,
+            "family": part.family,
+            "version": str(part.table.version),
+            "units": ",".join(str(unit) for unit in part.units),
+            "rank": str(part.rank),
+        }
+        for url in peer.urls:
+            try:
+                response = await self._session.get(
+                    f"{url}{MODEL_SLICE_PATH}",
+                    params=params,
+                    headers={"Accept-Encoding": "identity"},
+                )
+            except (aiohttp.ClientError, TimeoutError, OSError):
+                continue
+            try:
+                if response.status == 200:
+                    yield response
+                    return
+            finally:
+                response.release()
+            if response.status == 404:
+                break  # the node answered: it hasn't the file
+        yield None
 
     async def resolve_commit(self, repo: ModelId, revision: str = "main") -> str:
         return await self._hub.resolve_commit(repo, revision)

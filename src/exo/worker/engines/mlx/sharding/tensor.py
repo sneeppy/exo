@@ -46,6 +46,7 @@ class TensorParallelShardingStrategy(ABC):
         all_to_sharded_linear_in_place: Callable[..., None],
         sharded_to_all_linear_in_place: Callable[..., None],
         units: list[int] | None = None,
+        presliced: bool = False,
     ):
         self.all_to_sharded_linear = all_to_sharded_linear
         self.sharded_to_all_linear = sharded_to_all_linear
@@ -56,6 +57,8 @@ class TensorParallelShardingStrategy(ABC):
         # Each rank's share when they aren't equal; only families whose placement rules set
         # tensor_parallel_units get it (see sharding.uneven)
         self.units = units
+        # The weights loaded are already this rank's part (exo.download.slices)
+        self.presliced = presliced
 
     @abstractmethod
     def shard_model(

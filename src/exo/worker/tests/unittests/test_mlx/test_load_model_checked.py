@@ -10,6 +10,7 @@ from mlx.utils import tree_flatten
 from mlx_lm.models.llama import Model, ModelArgs
 
 from exo.shared.models.model_cards import ModelCard, ModelTask
+from exo.shared.types.backends import Backend
 from exo.shared.types.common import ModelId
 from exo.shared.types.memory import Memory
 from exo.shared.types.worker.shards import PipelineShardMetadata
@@ -58,6 +59,7 @@ def _pipeline_shard(start: int, end: int) -> PipelineShardMetadata:
         hidden_size=32,
         supports_tensor=False,
         tasks=[ModelTask.TextGeneration],
+        backends=[Backend.MlxMetal],
     )
     return PipelineShardMetadata(
         model_card=card,

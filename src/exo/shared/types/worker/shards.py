@@ -124,12 +124,25 @@ def per_node_download_enabled() -> bool:
     )
 
 
+def sliced_units(shard: ShardMetadata) -> list[int] | None:
+    """The units of a tensor shard whose node keeps only its part of the weight files (with
+    per-node downloads, see exo.download.slices); None for any other shard."""
+    if isinstance(shard, TensorShardMetadata) and per_node_download_enabled():
+        return shard.units
+    return None
+
+
 def covers(have: ShardMetadata, want: ShardMetadata) -> bool:
     """Whether files downloaded for ``have`` cover everything required by ``want``."""
     if have.model_card.model_id != want.model_card.model_id:
         return False
     if not per_node_download_enabled():
         return True
+    have_units, want_units = sliced_units(have), sliced_units(want)
+    if have_units is not None or want_units is not None:
+        # A rank's part of the files is of use to that rank alone. A whole copy isn't said to
+        # cover it either: the node then cuts its part, and gives up what others keep.
+        return have_units == want_units and have.device_rank == want.device_rank
     if not isinstance(have, PipelineShardMetadata):
         return True
     if have.start_layer == 0 and have.end_layer >= have.n_layers:

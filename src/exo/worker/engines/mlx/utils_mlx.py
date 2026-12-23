@@ -50,12 +50,13 @@ import contextlib
 
 import mlx.core as mx
 import mlx.nn as nn
+import mlx_lm.utils as mlx_lm_utils
 from mlx.utils import tree_flatten
 from mlx_lm.generate import generation_stream
 from mlx_lm.utils import load_model
 from pydantic import RootModel
 
-from exo.download import shard_files
+from exo.download import shard_files, slices
 from exo.download.download_utils import build_model_path
 from exo.shared.types.common import Host
 from exo.shared.types.memory import Memory
@@ -200,6 +201,60 @@ def _record_loaded_weight_names(names: set[str]) -> Generator[None]:
         nn.Module.load_weights = original
 
 
+# By the bits of a weight per uint8 scale: each of these modes has one (bits, group size)
+_MODES_WITH_UINT8_SCALES: dict[int, dict[str, object]] = {
+    4 * 16: {"group_size": 16, "bits": 4, "mode": "nvfp4"},
+    4 * 32: {"group_size": 32, "bits": 4, "mode": "mxfp4"},
+    8 * 32: {"group_size": 32, "bits": 8, "mode": "mxfp8"},
+}
+
+
+@contextlib.contextmanager
+def _quantization_of_parts(model_path: Path) -> Generator[None]:
+    """Let mlx-lm's load_model read weights that are one rank's part (exo.download.slices).
+
+    It works out a layer's quantization from the weight's width and the model's, which is
+    that of the whole. A part has the same number of weight bits for each scale, though.
+    """
+    if not slices.is_slices_dir(model_path):
+        yield
+        return
+    config = cast(
+        dict[str, dict[str, object]],
+        json.loads((model_path / "config.json").read_text()),
+    )
+    default = config.get("quantization") or {}
+
+    def infer(
+        path: str, module: nn.Module, weights: dict[str, mx.array]
+    ) -> dict[str, object]:
+        scales = weights[f"{path}.scales"]
+        bits_per_scale = weights[f"{path}.weight"].shape[-1] * 32 // scales.shape[-1]
+        found: dict[str, object] | None = None
+        if scales.dtype == mx.uint8:
+            found = _MODES_WITH_UINT8_SCALES.get(bits_per_scale)
+        elif default.get("mode", "affine") == "affine":
+            bits, group_size = default.get("bits"), default.get("group_size")
+            if (
+                isinstance(bits, int)
+                and isinstance(group_size, int)
+                and bits * group_size == bits_per_scale
+            ):
+                found = {"group_size": group_size, "bits": bits, "mode": "affine"}
+        if found is None:
+            raise ValueError(
+                f"Cannot tell how {path} is quantized: {bits_per_scale} bits per scale"
+            )
+        return dict(found)
+
+    original = mlx_lm_utils.infer_quant_config
+    mlx_lm_utils.infer_quant_config = infer
+    try:
+        yield
+    finally:
+        mlx_lm_utils.infer_quant_config = original
+
+
 def _is_layer_needed_for_shard(name: str, shard: PipelineShardMetadata) -> bool:
     layer = shard_files.layer_of(name)
     if layer is None:
@@ -225,7 +280,10 @@ def load_model_checked(
     allowed to be absent because those layers are dropped before evaluation.
     """
     loaded_names: set[str] = set()
-    with _record_loaded_weight_names(loaded_names):
+    with (
+        _record_loaded_weight_names(loaded_names),
+        _quantization_of_parts(model_path),
+    ):
         model, _ = load_model(
             model_path, lazy=True, strict=False, get_model_classes=get_model_classes
         )
@@ -372,7 +430,12 @@ def shard_and_load(
             logger.info(f"loading model from {model_path} with tensor parallelism")
             if shard_metadata.units is not None:
                 logger.info(f"Tensor parallel units by rank: {shard_metadata.units}")
-            model = yield from tensor_auto_parallel(model, group, shard_metadata.units)
+            presliced = slices.is_slices_dir(model_path)
+            if presliced:
+                logger.info("The weights on disk are already this rank's part")
+            model = yield from tensor_auto_parallel(
+                model, group, shard_metadata.units, presliced
+            )
         case PipelineShardMetadata():
             logger.info(f"loading model from {model_path} with pipeline parallelism")
             model = yield from pipeline_auto_parallel(model, group, shard_metadata)
