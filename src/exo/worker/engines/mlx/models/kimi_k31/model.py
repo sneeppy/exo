@@ -30,6 +30,9 @@ FP8_MAX = 448.0
 INDEXER_FP8 = os.environ.get("K31_INDEXER_FP8", "0") == "1"
 TIMING = os.environ.get("EXO_KIMI_TIMING", "0") == "1"
 TIMING_EVERY = int(os.environ.get("EXO_KIMI_TIMING_EVERY", "32"))
+TIMING_LAYERS = TIMING and os.environ.get("EXO_KIMI_TIMING_LAYERS", "0") == "1"
+TIMING_LAYERS_EVERY = int(os.environ.get("EXO_KIMI_TIMING_LAYERS_EVERY", "8"))
+TIMING_LAYERS_REPORT = int(os.environ.get("EXO_KIMI_TIMING_LAYERS_REPORT", "8"))
 
 
 @dataclass
@@ -277,6 +280,10 @@ class _TimingStats:
     steps: int = 0
     sums: dict[str, float] = field(default_factory=dict[str, float])
     last_end: float | None = None
+    decode_calls: int = 0
+    detail_steps: int = 0
+    detail_sums: dict[str, float] = field(default_factory=dict[str, float])
+    detail_layers: dict[str, int] = field(default_factory=dict[str, int])
 
 
 _TIMING_STATS = _TimingStats()
@@ -292,7 +299,11 @@ def _format_parts(parts: dict[str, float], scale: float) -> str:
 
 
 def _report_timing(
-    timer: _StageTimer, stage: PipelineStage, seq_len: int, num_layers: int
+    timer: _StageTimer,
+    stage: PipelineStage,
+    seq_len: int,
+    num_layers: int,
+    detailed: bool = False,
 ) -> None:
     stats = _TIMING_STATS
     rank = stage.group.rank()
@@ -304,6 +315,10 @@ def _report_timing(
             f"kimi timing rank {rank} layers [{stage.start},{stage.end}) prefill "
             f"{seq_len} tokens: {_format_parts(parts, 1.0)}"
         )
+        return
+    if detailed:
+        # A step split into parts is slower: keep it out of the decode averages
+        stats.last_end = None
         return
     if stats.last_end is not None:
         parts["between"] = timer.start - stats.last_end
@@ -323,6 +338,150 @@ def _report_timing(
     )
     stats.steps = 0
     stats.sums = {}
+
+
+def _next_step_detailed() -> bool:
+    stats = _TIMING_STATS
+    stats.decode_calls += 1
+    return stats.decode_calls % TIMING_LAYERS_EVERY == 0
+
+
+def _timed(acc: dict[str, float], name: str, fn: Any, *args: Any) -> Any:
+    """Run ``fn`` and evaluate its result, adding the wall time to ``acc[name]``.
+    The inputs must already be evaluated."""
+    start = time.perf_counter()
+    out = fn(*args)
+    mx.eval(out)
+    acc[name] = acc.get(name, 0.0) + time.perf_counter() - start
+    return out
+
+
+def _attn_kind(layer: Any) -> str:
+    if layer.is_linear:
+        return "attn_kda"
+    if isinstance(layer.self_attn, KimiK31DSAAttention):
+        return "attn_dsa"
+    return "attn_mla"
+
+
+def _mlp_detailed(mlp: Any, x: mx.array, acc: dict[str, float]) -> mx.array:
+    """``KimiK3SparseMoE.__call__`` (no sharding group) with each part timed."""
+    if not isinstance(mlp, kimi_k3.KimiK3SparseMoE):
+        return _timed(acc, "dense_mlp", mlp, x)
+    args = mlp.args
+    scores = _timed(acc, "moe_gate", mlp.gate, x)
+    inds, weights = _timed(
+        acc,
+        "moe_select",
+        kimi_k3._group_expert_select,  # pyright: ignore[reportPrivateUsage]
+        scores,
+        mlp.e_score_correction_bias,
+        args.num_experts_per_token,
+        args.num_expert_group,
+        args.topk_group,
+        args.routed_scaling_factor,
+        args.moe_renormalize,
+    )
+    y = x
+    if mlp.latent_size is not None:
+        y = _timed(acc, "moe_latent_down", mlp.routed_expert_down_proj, x)
+    y = _timed(acc, "moe_experts", mlp.switch_mlp, y, inds)
+    routed = y
+    y = _timed(
+        acc, "moe_combine", lambda: (routed * weights[..., None]).sum(axis=-2)
+    )
+    shared = (
+        _timed(acc, "moe_shared", mlp.shared_experts, x)
+        if mlp.shared_experts is not None
+        else None
+    )
+    if mlp.latent_size is not None:
+        latent = y
+        norm = mlp.routed_expert_norm
+        up = mlp.routed_expert_up_proj
+        y = _timed(
+            acc,
+            "moe_latent_up",
+            lambda: up(norm(latent) if norm is not None else latent),
+        )
+    if shared is not None:
+        y = y + shared
+    return y
+
+
+def _layer_detailed(
+    layer: Any,
+    x: mx.array,
+    mask: mx.array | None,
+    cache: Any,
+    blocks: Any,
+    acc: dict[str, float],
+) -> tuple[mx.array, Any]:
+    """``KimiK3DecoderLayer.__call__`` (inference) with each part timed."""
+    attn = _attn_kind(layer)
+    mx.eval(x)
+    if not layer.use_attn_res:
+        normed = _timed(acc, "norm", layer.input_layernorm, x)
+        h = x + _timed(acc, attn, layer.self_attn, normed, mask, cache)
+        normed = _timed(acc, "norm", layer.post_attention_layernorm, h)
+        return h + _mlp_detailed(layer.mlp, normed, acc), blocks
+
+    if layer._attn_res_w_eff is None:
+        layer._attn_res_w_eff = layer.self_attention_res_norm.weight.astype(
+            mx.float32
+        ) * layer.self_attention_res_proj.weight.reshape(-1)
+        layer._mlp_res_w_eff = layer.mlp_res_norm.weight.astype(
+            mx.float32
+        ) * layer.mlp_res_proj.weight.reshape(-1)
+
+    mix = kimi_k3._attn_res_mix  # pyright: ignore[reportPrivateUsage]
+    partial_sum: mx.array | None = x
+    h = _timed(acc, "res_mix", mix, blocks, x, layer._attn_res_w_eff, layer.eps, True)
+    if layer.is_block_start:
+        blocks.append(x)
+        partial_sum = None
+    normed = _timed(acc, "norm", layer.input_layernorm, h)
+    y = _timed(acc, attn, layer.self_attn, normed, mask, cache)
+    partial_sum = y if partial_sum is None else partial_sum + y
+    mx.eval(partial_sum)
+    if blocks.raw is not None:
+        mx.eval(blocks.raw, blocks.inv_rms)
+    h = _timed(
+        acc, "res_mix", mix, blocks, partial_sum, layer._mlp_res_w_eff, layer.eps, True
+    )
+    normed = _timed(acc, "norm", layer.post_attention_layernorm, h)
+    return partial_sum + _mlp_detailed(layer.mlp, normed, acc), blocks
+
+
+def _report_layers(
+    stage: PipelineStage, acc: dict[str, float], kinds: dict[str, int]
+) -> None:
+    stats = _TIMING_STATS
+    for name, value in acc.items():
+        stats.detail_sums[name] = stats.detail_sums.get(name, 0.0) + value
+    stats.detail_layers = kinds
+    stats.detail_steps += 1
+    if stats.detail_steps < TIMING_LAYERS_REPORT:
+        return
+    scale = 1000.0 / stats.detail_steps
+    total = sum(stats.detail_sums.values()) * scale
+    parts = ", ".join(
+        f"{name} {value * scale:.1f}ms"
+        for name, value in sorted(
+            stats.detail_sums.items(), key=lambda item: -item[1]
+        )
+    )
+    per_kind = ", ".join(
+        f"{kind} {stats.detail_sums.get(kind, 0.0) * scale / count:.2f}ms/layer x{count}"
+        for kind, count in sorted(kinds.items())
+    )
+    logger.info(
+        f"kimi layers rank {stage.group.rank()} layers [{stage.start},{stage.end}) "
+        f"split decode step avg of {stats.detail_steps}: total {total:.1f}ms; "
+        f"{parts}; {per_kind}"
+    )
+    stats.detail_steps = 0
+    stats.detail_sums = {}
 
 
 def _anchor_cache_dependency(cache_entry: object, dep: mx.array) -> None:
@@ -410,11 +569,29 @@ def _forward_text_model(
     if timer is not None:
         timer.mark("recv")
 
+    detailed = (
+        timer is not None
+        and TIMING_LAYERS
+        and int(h.shape[1]) == 1
+        and _next_step_detailed()
+    )
+    detail_acc: dict[str, float] = {}
+    detail_kinds: dict[str, int] = {}
     for i in range(num_layers):
         layer = text_model.layers[start_idx + i]
         assert layer is not None
         mask = ssm_mask if layer.is_linear else attn_mask
-        h, blocks = layer(h, mask=mask, cache=layer_caches[i], blocks=blocks)
+        if detailed:
+            kind = _attn_kind(layer)
+            detail_kinds[kind] = detail_kinds.get(kind, 0) + 1
+            h, blocks = _layer_detailed(
+                layer, h, mask, layer_caches[i], blocks, detail_acc
+            )
+        else:
+            h, blocks = layer(h, mask=mask, cache=layer_caches[i], blocks=blocks)
+
+    if detailed and stage is not None:
+        _report_layers(stage, detail_acc, detail_kinds)
 
     if timer is not None:
         timer.mark("build")
@@ -468,7 +645,7 @@ def _forward_text_model(
 
     if timer is not None and stage is not None:
         timer.mark("gather")
-        _report_timing(timer, stage, int(h.shape[1]), num_layers)
+        _report_timing(timer, stage, int(h.shape[1]), num_layers, detailed)
 
     return text_model.norm(h)
 
