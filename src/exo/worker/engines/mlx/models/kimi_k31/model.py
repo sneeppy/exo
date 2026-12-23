@@ -10,7 +10,8 @@ Provenance:
 """
 
 import os
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
 from typing import Any, Literal, cast
 
 import mlx.core as mx
@@ -23,8 +24,12 @@ from mlx_lm.models.base import (
 )
 from mlx_lm.models.cache import ArraysCache, CacheList, KVCache
 
+from exo.worker.runner.bootstrap import logger
+
 FP8_MAX = 448.0
 INDEXER_FP8 = os.environ.get("K31_INDEXER_FP8", "0") == "1"
+TIMING = os.environ.get("EXO_KIMI_TIMING", "0") == "1"
+TIMING_EVERY = int(os.environ.get("EXO_KIMI_TIMING_EVERY", "32"))
 
 
 @dataclass
@@ -253,6 +258,73 @@ class PipelineStage:
     in_blocks: int = 0
 
 
+class _StageTimer:
+    """Wall time of one forward on this rank, split at the pipeline's sync points."""
+
+    def __init__(self) -> None:
+        self.start = time.perf_counter()
+        self.last = self.start
+        self.parts: dict[str, float] = {}
+
+    def mark(self, name: str) -> None:
+        now = time.perf_counter()
+        self.parts[name] = self.parts.get(name, 0.0) + now - self.last
+        self.last = now
+
+
+@dataclass
+class _TimingStats:
+    steps: int = 0
+    sums: dict[str, float] = field(default_factory=dict[str, float])
+    last_end: float | None = None
+
+
+_TIMING_STATS = _TimingStats()
+_TIMING_ORDER = ("recv", "build", "compute", "send", "gather", "between", "step")
+
+
+def _format_parts(parts: dict[str, float], scale: float) -> str:
+    return ", ".join(
+        f"{name} {parts[name] * scale * 1000:.1f}ms"
+        for name in _TIMING_ORDER
+        if name in parts
+    )
+
+
+def _report_timing(
+    timer: _StageTimer, stage: PipelineStage, seq_len: int, num_layers: int
+) -> None:
+    stats = _TIMING_STATS
+    rank = stage.group.rank()
+    parts = dict(timer.parts)
+    parts["step"] = timer.last - timer.start
+    if seq_len > 1:
+        stats.last_end = None
+        logger.info(
+            f"kimi timing rank {rank} layers [{stage.start},{stage.end}) prefill "
+            f"{seq_len} tokens: {_format_parts(parts, 1.0)}"
+        )
+        return
+    if stats.last_end is not None:
+        parts["between"] = timer.start - stats.last_end
+    stats.last_end = timer.last
+    for name, value in parts.items():
+        stats.sums[name] = stats.sums.get(name, 0.0) + value
+    stats.steps += 1
+    if stats.steps < TIMING_EVERY:
+        return
+    scale = 1.0 / stats.steps
+    per_layer = stats.sums.get("compute", 0.0) * scale * 1000 / max(num_layers, 1)
+    full = (stats.sums["step"] + stats.sums.get("between", 0.0)) * scale
+    logger.info(
+        f"kimi timing rank {rank} layers [{stage.start},{stage.end}) decode avg of "
+        f"{stats.steps}: {_format_parts(stats.sums, scale)}; compute per layer "
+        f"{per_layer:.2f}ms; {1 / full:.2f} tok/s"
+    )
+    stats.steps = 0
+    stats.sums = {}
+
+
 def _anchor_cache_dependency(cache_entry: object, dep: mx.array) -> None:
     """Ensure distributed sends evaluate before lazy cache writes are discarded."""
     if cache_entry is None:
@@ -282,6 +354,7 @@ def _forward_text_model(
 ) -> mx.array:
     """Run ``KimiK3TextModel`` with ``input_embeddings`` and EXO rank-0-first pipeline
     stages (packing Attention Residuals ``ResidualBlocks`` across arbitrary layer cuts)."""
+    timer = _StageTimer() if TIMING and stage is not None else None
     h = (
         input_embeddings
         if input_embeddings is not None
@@ -334,12 +407,22 @@ def _forward_text_model(
         else:
             h = mx.distributed.recv_like(h, stage.previous_rank, group=stage.group)
             mx.eval(h)
+    if timer is not None:
+        timer.mark("recv")
 
     for i in range(num_layers):
         layer = text_model.layers[start_idx + i]
         assert layer is not None
         mask = ssm_mask if layer.is_linear else attn_mask
         h, blocks = layer(h, mask=mask, cache=layer_caches[i], blocks=blocks)
+
+    if timer is not None:
+        timer.mark("build")
+        if blocks is not None and blocks.raw is not None:
+            mx.eval(h, blocks.raw)
+        else:
+            mx.eval(h)
+        timer.mark("compute")
 
     if stage is not None and stage.next_rank is not None:
         if blocks is not None:
@@ -372,6 +455,8 @@ def _forward_text_model(
             text_model.args.rms_norm_eps,
             not text_model.training,
         )
+    if timer is not None:
+        timer.mark("send")
 
     if stage is not None and stage.group.size() > 1:
         out_h = h.astype(boundary_dtype)
@@ -380,6 +465,10 @@ def _forward_text_model(
         mx.eval(gathered)
         h = gathered[stage.last_rank * batch : (stage.last_rank + 1) * batch]
         mx.eval(h)
+
+    if timer is not None and stage is not None:
+        timer.mark("gather")
+        _report_timing(timer, stage, int(h.shape[1]), num_layers)
 
     return text_model.norm(h)
 
