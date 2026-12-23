@@ -198,6 +198,23 @@ class PeerHub:
                 return None  # the node answered: it hasn't the file
         return None
 
+    async def holds(
+        self, peer: Peer, repo: ModelId, commit: str, file: RepoFile
+    ) -> bool:
+        """Whether ``peer`` has its own verified copy of ``file`` at ``commit``: it hands out
+        no other (see :func:`local_file`). Asks for the last byte only."""
+        if file.size <= 0:
+            return False
+        response = await self._file_from(peer, repo, commit, file.path, file.size - 1)
+        if response is None:
+            return False
+        try:
+            return response.status == 206 and response.headers.get(
+                "Content-Range", ""
+            ).endswith(f"/{file.size}")
+        finally:
+            response.release()
+
     async def peer_manifest(self, repo: ModelId) -> tuple[str, list[RepoFile]] | None:
         """The commit and files of the first node that downloads ``repo``"""
         for peer in self._peers():

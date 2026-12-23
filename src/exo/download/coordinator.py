@@ -29,7 +29,7 @@ import anyio
 from anyio import BrokenResourceError, ClosedResourceError, to_thread
 from loguru import logger
 
-from exo.download import shard_files, store, transfer
+from exo.download import prune, shard_files, store, transfer
 from exo.download.hub import Hub, PermanentError, RevisionGoneError, Source
 from exo.download.peers import Peer, PeerHub
 from exo.download.store import NotEnoughSpaceError
@@ -54,6 +54,7 @@ from exo.shared.types.commands import (
 from exo.shared.types.common import NodeId
 from exo.shared.types.events import Event, NodeDownloadProgress
 from exo.shared.types.memory import Memory
+from exo.shared.types.state import State
 from exo.shared.types.worker.downloads import (
     DownloadCompleted,
     DownloadFailed,
@@ -100,6 +101,8 @@ class DownloadCoordinator:
     offline: bool = False
     # The other nodes of the cluster to ask for a model's files before the Hub, best first
     peers: Callable[[ModelId], Sequence[Peer]] | None = None
+    # The cluster's state, to see which files a placement moved to another node
+    cluster_state: Callable[[], State] | None = None
 
     _models: dict[ModelId, _Model] = field(init=False, default_factory=dict)
     _locks: Locks = field(init=False, default_factory=Locks)
@@ -525,6 +528,7 @@ class DownloadCoordinator:
             for card in cards:
                 try:
                     await self._rescan(card, announce_idle=first_full_scan)
+                    await self._prune(card.model_id)
                 except (BrokenResourceError, ClosedResourceError):
                     raise
                 except Exception as error:
@@ -556,6 +560,83 @@ class DownloadCoordinator:
             or (previous is not None and not is_not_on_disk(previous))
         ):
             await self._send(status)
+
+    # --- files a placement moved to another node -------------------------------------
+
+    def _placement(self, model: _Model) -> prune.Placement | None:
+        """Where the model's running instances need its files; None while any of it is
+        starting, or downloading here."""
+        if (
+            self.cluster_state is None
+            or model.running is not None
+            or isinstance(model.status, DownloadFailed)
+        ):
+            return None
+        return prune.settled_placement(
+            self.cluster_state(), self.node_id, model.shard.model_card.model_id
+        )
+
+    async def _prune(self, model_id: ModelId) -> None:
+        """Delete the weight files that moved to other nodes with their layers."""
+        model, peers = self._models.get(model_id), self.peers
+        if model is None or peers is None:
+            return
+        placement = self._placement(model)
+        if placement is None:
+            return
+        freed = 0
+        for directory in await to_thread.run_sync(store.writable_copies, model_id):
+            freed += await self._prune_copy(
+                model, directory, placement, peers(model_id)
+            )
+        if freed > 0:
+            # What is left is this node's part, not the copy the last status described
+            model.shard = placement.here[0]
+            model.generation += 1
+            await self._settle_idle(model)
+
+    async def _prune_copy(
+        self,
+        model: _Model,
+        directory: Path,
+        placement: prune.Placement,
+        peers: Sequence[Peer],
+    ) -> int:
+        model_id = model.shard.model_card.model_id
+        if directory.is_symlink():
+            return 0  # linked in from elsewhere: not exo's files to delete
+        manifest = await to_thread.run_sync(store.read_manifest, directory)
+        if manifest is None:
+            return 0
+        surplus = await to_thread.run_sync(
+            prune.surplus_files, directory, manifest, placement
+        )
+        if not surplus:
+            return 0
+        settings = self.settings
+        async with (
+            Hub.connect(
+                connect_timeout=settings.connect_timeout,
+                idle_timeout=settings.idle_timeout,
+                metadata_timeout=settings.metadata_timeout,
+            ) as huggingface,
+            PeerHub.connect(huggingface, lambda: peers) as hub,
+        ):
+            files = await prune.confirmed(
+                hub, peers, model_id, manifest.commit, surplus
+            )
+        if not files:
+            return 0
+        async with self._locks.directory(directory):
+            # The other nodes took a while to answer: only if nothing changed meanwhile
+            if self._placement(model) != placement:
+                return 0
+            freed = await to_thread.run_sync(prune.remove, directory, manifest, files)
+        logger.info(
+            f"{model_id}: deleted {len(files)} files ({freed / 1e9:.1f} GB) that other "
+            "nodes hold for their layers"
+        )
+        return freed
 
 
 def _eta_ms(remaining: int, speed: float) -> int:

@@ -234,6 +234,8 @@ class Node:
                 args.api_port,
                 membership.is_reachable,
             )
+            # ... and files whose layers moved to another node are deleted here
+            download_coordinator.cluster_state = lambda: peer_view.state
         deployment_keeper = DeploymentKeeper(
             EXO_DEPLOYMENTS_FILE,
             state=(lambda: state_view.state)

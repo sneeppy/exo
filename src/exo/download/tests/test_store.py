@@ -13,6 +13,7 @@ from exo.download import store
 from exo.download.hub import RepoFile
 from exo.download.store import Manifest, NotEnoughSpaceError
 from exo.download.tests.harness import DiskUsage
+from exo.shared.types.backends import Backend
 from exo.shared.types.common import ModelId
 
 MODEL_ID = ModelId("test-org/test-model")
@@ -167,6 +168,7 @@ class TestCompleteness:
             hidden_size=64,
             supports_tensor=False,
             tasks=[ModelTask.TextGeneration],
+            backends=[Backend.MlxMetal],
         )
         shard_0 = PipelineShardMetadata(
             model_card=card,
