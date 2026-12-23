@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import os
 import time
+from collections.abc import AsyncIterator, Callable, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -27,8 +29,9 @@ import anyio
 from anyio import BrokenResourceError, ClosedResourceError, to_thread
 from loguru import logger
 
-from exo.download import store, transfer
-from exo.download.hub import Hub, PermanentError, RevisionGoneError
+from exo.download import prune, shard_files, store, transfer
+from exo.download.hub import Hub, PermanentError, RevisionGoneError, Source
+from exo.download.peers import Peer, PeerHub
 from exo.download.store import NotEnoughSpaceError
 from exo.download.transfer import (
     DownloadSettings,
@@ -51,6 +54,7 @@ from exo.shared.types.commands import (
 from exo.shared.types.common import NodeId
 from exo.shared.types.events import Event, NodeDownloadProgress
 from exo.shared.types.memory import Memory
+from exo.shared.types.state import State
 from exo.shared.types.worker.downloads import (
     DownloadCompleted,
     DownloadFailed,
@@ -60,7 +64,7 @@ from exo.shared.types.worker.downloads import (
     DownloadProgressData,
     is_not_on_disk,
 )
-from exo.shared.types.worker.shards import ShardMetadata, whole_model_shard
+from exo.shared.types.worker.shards import ShardMetadata, covers, whole_model_shard
 from exo.utils.channels import Receiver, Sender
 from exo.utils.task_group import TaskGroup
 
@@ -95,6 +99,10 @@ class DownloadCoordinator:
     download_command_receiver: Receiver[ForwarderDownloadCommand]
     event_sender: Sender[Event]
     offline: bool = False
+    # The other nodes of the cluster to ask for a model's files before the Hub, best first
+    peers: Callable[[ModelId], Sequence[Peer]] | None = None
+    # The cluster's state, to see which files a placement moved to another node
+    cluster_state: Callable[[], State] | None = None
 
     _models: dict[ModelId, _Model] = field(init=False, default_factory=dict)
     _locks: Locks = field(init=False, default_factory=Locks)
@@ -163,10 +171,17 @@ class DownloadCoordinator:
     async def _start(self, shard: ShardMetadata) -> None:
         model_id = shard.model_card.model_id
         model = self._models.setdefault(model_id, _Model(shard))
-        if model.running is not None or isinstance(model.status, DownloadCompleted):
-            # Workers only ask when the cluster's state lacks this status: repeat it
-            if model.status is not None:
-                await self._send(model.status)
+        if model.running is not None:
+            if covers(model.shard, shard):
+                # Workers only ask when the cluster's state lacks this status: repeat it
+                if model.status is not None:
+                    await self._send(model.status)
+                return
+            await self._stop(model)
+        elif isinstance(model.status, DownloadCompleted) and covers(
+            model.status.shard_metadata, shard
+        ):
+            await self._send(model.status)
             return
         model.shard = shard
         model.generation += 1
@@ -287,11 +302,14 @@ class DownloadCoordinator:
         settings = self.settings
         card, progress = model.shard.model_card, running.progress
         for attempt in (1, 2):
-            async with Hub.connect(
-                connect_timeout=settings.connect_timeout,
-                idle_timeout=settings.idle_timeout,
-                metadata_timeout=settings.metadata_timeout,
-            ) as hub:
+            async with (
+                Hub.connect(
+                    connect_timeout=settings.connect_timeout,
+                    idle_timeout=settings.idle_timeout,
+                    metadata_timeout=settings.metadata_timeout,
+                ) as huggingface,
+                self._source(huggingface, card.model_id) as hub,
+            ):
                 try:
                     parts = await transfer.retrying(
                         lambda: transfer.plan(
@@ -300,6 +318,8 @@ class DownloadCoordinator:
                             progress,
                             self._locks,
                             lambda repo: self._reserved(model, repo),
+                            shard=model.shard,
+                            settings=settings,
                         ),
                         progress,
                         settings,
@@ -318,6 +338,16 @@ class DownloadCoordinator:
                             await to_thread.run_sync(store.forget_manifest, directory)
                     progress.reset()
         raise AssertionError("unreachable")
+
+    @asynccontextmanager
+    async def _source(self, hub: Hub, model_id: ModelId) -> AsyncIterator[Source]:
+        """Where a download gets its files: the cluster's other nodes, then the Hub"""
+        peers = self.peers
+        if peers is None:
+            yield hub
+            return
+        async with PeerHub.connect(hub, lambda: peers(model_id)) as peer_hub:
+            yield peer_hub
 
     def _reserved(self, excluding: _Model, repo: ModelId) -> dict[Path, int]:
         """Bytes other running downloads still need, by models dir; a repo dir two
@@ -402,11 +432,11 @@ class DownloadCoordinator:
 
     def _completed(self, model: _Model, directory: Path) -> DownloadCompleted:
         manifest = store.read_manifest(directory)
-        total = (
-            Memory.from_bytes(manifest.total)
-            if manifest is not None
-            else model.shard.model_card.storage_size
-        )
+        if manifest is not None:
+            files = shard_files.needed_files(directory, manifest.files, model.shard)
+            total = Memory.from_bytes(sum(f.size for f in files))
+        else:
+            total = model.shard.model_card.storage_size
         return DownloadCompleted(
             node_id=self.node_id,
             shard_metadata=model.shard,
@@ -418,7 +448,7 @@ class DownloadCoordinator:
     def _idle_status(self, model: _Model) -> DownloadProgress:
         """Completed or Pending, from what is on disk (blocking)."""
         card = model.shard.model_card
-        found = store.find_complete(card.model_id, card)
+        found = store.find_complete(card.model_id, card, shard=model.shard)
         if found is not None:
             return self._completed(model, found)
         directory = next(
@@ -429,10 +459,9 @@ class DownloadCoordinator:
         if directory is not None:
             manifest = store.read_manifest(directory)
             if manifest is not None:
-                total = manifest.total
-                downloaded = sum(
-                    store.present_bytes(directory, f) for f in manifest.files
-                )
+                files = shard_files.needed_files(directory, manifest.files, model.shard)
+                total = sum(f.size for f in files)
+                downloaded = sum(store.present_bytes(directory, f) for f in files)
             else:
                 downloaded = min(store.legacy_present_bytes(directory), total)
         return DownloadPending(
@@ -499,6 +528,7 @@ class DownloadCoordinator:
             for card in cards:
                 try:
                     await self._rescan(card, announce_idle=first_full_scan)
+                    await self._prune(card.model_id)
                 except (BrokenResourceError, ClosedResourceError):
                     raise
                 except Exception as error:
@@ -530,6 +560,83 @@ class DownloadCoordinator:
             or (previous is not None and not is_not_on_disk(previous))
         ):
             await self._send(status)
+
+    # --- files a placement moved to another node -------------------------------------
+
+    def _placement(self, model: _Model) -> prune.Placement | None:
+        """Where the model's running instances need its files; None while any of it is
+        starting, or downloading here."""
+        if (
+            self.cluster_state is None
+            or model.running is not None
+            or isinstance(model.status, DownloadFailed)
+        ):
+            return None
+        return prune.settled_placement(
+            self.cluster_state(), self.node_id, model.shard.model_card.model_id
+        )
+
+    async def _prune(self, model_id: ModelId) -> None:
+        """Delete the weight files that moved to other nodes with their layers."""
+        model, peers = self._models.get(model_id), self.peers
+        if model is None or peers is None:
+            return
+        placement = self._placement(model)
+        if placement is None:
+            return
+        freed = 0
+        for directory in await to_thread.run_sync(store.writable_copies, model_id):
+            freed += await self._prune_copy(
+                model, directory, placement, peers(model_id)
+            )
+        if freed > 0:
+            # What is left is this node's part, not the copy the last status described
+            model.shard = placement.here[0]
+            model.generation += 1
+            await self._settle_idle(model)
+
+    async def _prune_copy(
+        self,
+        model: _Model,
+        directory: Path,
+        placement: prune.Placement,
+        peers: Sequence[Peer],
+    ) -> int:
+        model_id = model.shard.model_card.model_id
+        if directory.is_symlink():
+            return 0  # linked in from elsewhere: not exo's files to delete
+        manifest = await to_thread.run_sync(store.read_manifest, directory)
+        if manifest is None:
+            return 0
+        surplus = await to_thread.run_sync(
+            prune.surplus_files, directory, manifest, placement
+        )
+        if not surplus:
+            return 0
+        settings = self.settings
+        async with (
+            Hub.connect(
+                connect_timeout=settings.connect_timeout,
+                idle_timeout=settings.idle_timeout,
+                metadata_timeout=settings.metadata_timeout,
+            ) as huggingface,
+            PeerHub.connect(huggingface, lambda: peers) as hub,
+        ):
+            files = await prune.confirmed(
+                hub, peers, model_id, manifest.commit, surplus
+            )
+        if not files:
+            return 0
+        async with self._locks.directory(directory):
+            # The other nodes took a while to answer: only if nothing changed meanwhile
+            if self._placement(model) != placement:
+                return 0
+            freed = await to_thread.run_sync(prune.remove, directory, manifest, files)
+        logger.info(
+            f"{model_id}: deleted {len(files)} files ({freed / 1e9:.1f} GB) that other "
+            "nodes hold for their layers"
+        )
+        return freed
 
 
 def _eta_ms(remaining: int, speed: float) -> int:

@@ -19,6 +19,7 @@ import hashlib
 import json
 import os
 import random
+import shutil
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Iterator, Mapping
@@ -32,12 +33,12 @@ import anyio
 from anyio import to_thread
 from loguru import logger
 
-from exo.download import store
+from exo.download import shard_files, store
 from exo.download.hub import (
-    Hub,
     PermanentError,
     RateLimitedError,
     RepoFile,
+    Source,
     TransientError,
     chunks,
     is_safe_path,
@@ -45,6 +46,7 @@ from exo.download.hub import (
 from exo.download.store import PARTIAL_SUFFIX, Manifest
 from exo.shared.models.model_cards import ModelCard
 from exo.shared.types.common import ModelId
+from exo.shared.types.worker.shards import ShardMetadata
 
 
 @dataclass(frozen=True)
@@ -197,6 +199,11 @@ class Part:
     manifest: Manifest
     key_prefix: str = ""
     check_index: bool = True
+    files: list[RepoFile] | None = None
+
+    @property
+    def selected_files(self) -> list[RepoFile]:
+        return self.manifest.files if self.files is None else self.files
 
 
 def parts_of(card: ModelCard) -> list[tuple[ModelId, tuple[str, ...] | None]]:
@@ -207,62 +214,138 @@ def parts_of(card: ModelCard) -> list[tuple[ModelId, tuple[str, ...] | None]]:
 
 
 async def plan(
-    hub: Hub,
+    hub: Source,
     card: ModelCard,
     progress: Progress,
     locks: Locks,
     reserved: Callable[[ModelId], Mapping[Path, int]],
+    *,
+    shard: ShardMetadata | None = None,
+    settings: DownloadSettings | None = None,
 ) -> list[Part]:
     """Pin each repo of the model to a commit and pick where it goes.
 
-    A repo with a manifest resumes its commit and files; otherwise ``main`` is
-    resolved now. The dir is chosen, and its space reserved, under ``locks.space``
+    A repo with a manifest resumes its commit and files; otherwise it takes those
+    another node of the cluster downloads, or ``main`` is resolved now. The dir is chosen, and its space reserved, under ``locks.space``
     (``reserved(repo)`` is what other downloads still need, by models dir, not
     counting this repo), and the manifest is written there before any file is
     fetched.
+
+    When ``shard`` is a partial pipeline shard (and ``EXO_PER_NODE_DOWNLOAD`` is
+    enabled), the safetensors index is fetched first so only the weight files
+    needed for that shard's layers are selected for download and space checks.
     """
     progress.reset()
     result: list[Part] = []
+    fetch_settings = settings or DownloadSettings()
     for repo, only in parts_of(card):
         with _disk_errors(repo):
             existing = await _io(locks, _existing_manifest, repo)
         if existing is not None:
             commit, files = existing[1].commit, existing[1].files
         else:
-            commit = await hub.resolve_commit(repo)
-            files = store.wanted_files(
-                await hub.list_files(repo, commit),
-                image_model=store.is_image_model(card),
-                only=only,
-            )
-            if not files:
-                raise PermanentError(f"{repo} has no files to download.")
+            commit, files = await _commit_and_files(hub, card, repo, only)
         if unsafe := next((f.path for f in files if not is_safe_path(f.path)), None):
             raise PermanentError(f"{repo} lists a file exo won't write: {unsafe!r}.")
         manifest = Manifest(repo=str(repo), commit=commit, files=files)
+        prefix = "" if repo == card.model_id else f"{repo}/"
+        check_index = only is None and not store.is_image_model(card)
+
+        selected: list[RepoFile] = files
+        index_dir: Path | None = None
+        idx_files: list[RepoFile] = []
+        if repo == card.model_id and check_index and shard_files.is_partial(shard):
+            idx_files = shard_files.index_files(files)
+            if idx_files:
+                with _disk_errors(repo):
+                    if existing is not None and await _io(
+                        locks, _all_files_present, existing[0], idx_files
+                    ):
+                        index_dir = existing[0]
+                    else:
+                        async with locks.space:
+                            index_root, _ = await _io(
+                                locks,
+                                store.choose_root,
+                                repo,
+                                idx_files,
+                                reserved(repo),
+                            )
+                            index_dir = index_root / repo.normalize()
+                index_part = Part(
+                    repo, index_dir, manifest, prefix, check_index=check_index
+                )
+                async with locks.directory(index_dir):
+                    for idx_file in idx_files:
+                        await fetch_file(
+                            hub,
+                            index_part,
+                            idx_file,
+                            Progress(),
+                            fetch_settings,
+                            locks,
+                        )
+                with _disk_errors(repo):
+                    selected = await _io(
+                        locks, shard_files.needed_files, index_dir, files, shard
+                    )
+
         with _disk_errors(repo):
             async with locks.space:
                 root, needed = await _io(
-                    locks, store.choose_root, repo, files, reserved(repo)
+                    locks, store.choose_root, repo, selected, reserved(repo)
                 )
                 model_dir = root / repo.normalize()
                 progress.needed[model_dir] = needed
+            if index_dir is not None and index_dir != model_dir:
+                await _io(locks, _copy_files, index_dir, model_dir, idx_files)
             if existing is not None and existing[0] != model_dir:
                 # the old dir ran out of room: its partial files are of no more use
                 await _io(locks, store.drop_partials, existing[0])
             current = await _io(locks, store.read_manifest, model_dir)
             if current is None or (current.commit, current.files) != (commit, files):
                 await _io(locks, store.write_manifest, model_dir, manifest)
-            present = await _io(locks, _present, model_dir, files)
-        prefix = "" if repo == card.model_id else f"{repo}/"
-        check_index = only is None and not store.is_image_model(card)
-        result.append(Part(repo, model_dir, manifest, prefix, check_index))
-        for file, downloaded in zip(files, present, strict=True):
+            present = await _io(locks, _present, model_dir, selected)
+        result.append(Part(repo, model_dir, manifest, prefix, check_index, selected))
+        for file, downloaded in zip(selected, present, strict=True):
             progress.files[prefix + file.path] = FileProgress(
                 size=file.size, downloaded=downloaded
             )
     progress.model_dir = result[0].model_dir
     return result
+
+
+async def _commit_and_files(
+    hub: Source, card: ModelCard, repo: ModelId, only: tuple[str, ...] | None
+) -> tuple[str, list[RepoFile]]:
+    """The commit to pin and the files to fetch: those another node of the cluster
+    downloads, so every node fetches the same commit; else ``main``'s on the Hub."""
+    image_model = store.is_image_model(card)
+    if (adopted := await hub.peer_manifest(repo)) is not None:
+        commit, listed = adopted
+        files = store.wanted_files(listed, image_model=image_model, only=only)
+        if files:
+            return commit, files
+    commit = await hub.resolve_commit(repo)
+    files = store.wanted_files(
+        await hub.list_files(repo, commit), image_model=image_model, only=only
+    )
+    if not files:
+        raise PermanentError(f"{repo} has no files to download.")
+    return commit, files
+
+
+def _all_files_present(model_dir: Path, files: list[RepoFile]) -> bool:
+    return all(store.file_size(model_dir / f.path) == f.size for f in files)
+
+
+def _copy_files(src_dir: Path, dst_dir: Path, files: list[RepoFile]) -> None:
+    for file in files:
+        src = src_dir / file.path
+        dst = dst_dir / file.path
+        if store.file_size(src) == file.size and store.file_size(dst) != file.size:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
 
 
 def _existing_manifest(repo: ModelId) -> tuple[Path, Manifest] | None:
@@ -282,7 +365,7 @@ def _present(model_dir: Path, files: list[RepoFile]) -> list[int]:
 
 
 async def download(
-    hub: Hub,
+    hub: Source,
     parts: list[Part],
     progress: Progress,
     settings: DownloadSettings,
@@ -303,15 +386,18 @@ async def download(
         async with locks.directory(part.model_dir):
             async with anyio.create_task_group() as group:
                 # small files first: the index is checked before the weights arrive
-                for file in sorted(part.manifest.files, key=lambda f: f.size):
+                for file in sorted(part.selected_files, key=lambda f: f.size):
                     group.start_soon(one, part, file)
             with _disk_errors(part.repo):
-                await _io(
-                    locks,
-                    store.write_manifest,
-                    part.model_dir,
-                    part.manifest.model_copy(update={"complete": True}),
-                )
+                if await _io(
+                    locks, _all_files_present, part.model_dir, part.manifest.files
+                ):
+                    await _io(
+                        locks,
+                        store.write_manifest,
+                        part.model_dir,
+                        part.manifest.model_copy(update={"complete": True}),
+                    )
 
     try:
         async with anyio.create_task_group() as group:
@@ -429,7 +515,7 @@ class _StartOverError(Exception):
 
 
 async def fetch_file(
-    hub: Hub,
+    hub: Source,
     part: Part,
     file: RepoFile,
     progress: Progress,
@@ -466,7 +552,8 @@ async def fetch_file(
                         await _io(locks, _rename, partial_path, final, file)
                     return
                 except _MismatchError:
-                    if not state.inherited:
+                    # a bad copy from another node isn't counted: that node isn't asked again
+                    if not hub.distrust(part.repo, file.path) and not state.inherited:
                         state.mismatches += 1
                     logger.warning(
                         f"{part.repo}/{file.path} failed its hash check"
@@ -492,7 +579,7 @@ async def fetch_file(
 
 
 async def _fetch_once(
-    hub: Hub,
+    hub: Source,
     part: Part,
     state: FileState,
     partial_path: Path,
@@ -525,7 +612,7 @@ async def _fetch_once(
                 if response.status == 416:
                     if offset == 0:
                         raise PermanentError(
-                            f"Hugging Face won't send {file.path} (416)."
+                            f"The server won't send {file.path} (416)."
                         )
                     raise _StartOverError()
                 if response.status == 200 and offset > 0:
@@ -539,9 +626,7 @@ async def _fetch_once(
                     response.headers.get("Content-Range", ""), offset
                 ):
                     if offset == 0:
-                        raise TransientError(
-                            "Hugging Face sent the wrong part of a file"
-                        )
+                        raise TransientError("The server sent the wrong part of a file")
                     raise _StartOverError()
                 async with aclosing(chunks(response, settings.chunk_size)) as body:
                     async for chunk in body:

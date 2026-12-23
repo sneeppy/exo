@@ -1,3 +1,4 @@
+import os
 from enum import Enum
 from typing import TypeAlias, final
 
@@ -109,4 +110,34 @@ def whole_model_shard(card: ModelCard) -> PipelineShardMetadata:
         start_layer=0,
         end_layer=card.n_layers,
         n_layers=card.n_layers,
+    )
+
+
+_PER_NODE_DOWNLOAD_TRUTHY = frozenset({"1", "true", "yes", "on"})
+
+
+def per_node_download_enabled() -> bool:
+    """Whether per-node pipeline shard downloading is enabled."""
+    return (
+        os.environ.get("EXO_PER_NODE_DOWNLOAD", "").strip().lower()
+        in _PER_NODE_DOWNLOAD_TRUTHY
+    )
+
+
+def covers(have: ShardMetadata, want: ShardMetadata) -> bool:
+    """Whether files downloaded for ``have`` cover everything required by ``want``."""
+    if have.model_card.model_id != want.model_card.model_id:
+        return False
+    if not per_node_download_enabled():
+        return True
+    if not isinstance(have, PipelineShardMetadata):
+        return True
+    if have.start_layer == 0 and have.end_layer >= have.n_layers:
+        return True
+    if not isinstance(want, PipelineShardMetadata):
+        return False
+    return (
+        have.n_layers == want.n_layers
+        and have.start_layer <= want.start_layer
+        and have.end_layer >= want.end_layer
     )

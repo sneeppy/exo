@@ -55,6 +55,7 @@ from mlx_lm.generate import generation_stream
 from mlx_lm.utils import load_model
 from pydantic import RootModel
 
+from exo.download import shard_files
 from exo.download.download_utils import build_model_path
 from exo.shared.types.common import Host
 from exo.shared.types.memory import Memory
@@ -199,7 +200,18 @@ def _record_loaded_weight_names(names: set[str]) -> Generator[None]:
         nn.Module.load_weights = original
 
 
-def load_model_checked(model_path: Path) -> nn.Module:
+def _is_layer_needed_for_shard(name: str, shard: PipelineShardMetadata) -> bool:
+    layer = shard_files.layer_of(name)
+    if layer is None:
+        return True
+    if shard.start_layer <= layer < shard.end_layer:
+        return True
+    return layer >= shard.n_layers and shard.end_layer >= shard.n_layers
+
+
+def load_model_checked(
+    model_path: Path, shard: ShardMetadata | None = None
+) -> nn.Module:
     """mlx-lm's load_model(lazy=True, strict=False), refusing checkpoints that leave
     model parameters unset.
 
@@ -207,6 +219,10 @@ def load_model_checked(model_path: Path) -> nn.Module:
     towers), but it also silently keeps any parameter the checkpoint lacks at its random
     initialisation. That is how GLM-5.2/5.3 ran with 57 randomly initialised DSA indexers
     on an mlx-lm without cross-layer indexer sharing.
+
+    When ``shard`` is a partial pipeline shard (with ``EXO_PER_NODE_DOWNLOAD=1``),
+    parameters belonging to decoder layers outside ``[start_layer, end_layer)`` are
+    allowed to be absent because those layers are dropped before evaluation.
     """
     loaded_names: set[str] = set()
     with _record_loaded_weight_names(loaded_names):
@@ -215,6 +231,8 @@ def load_model_checked(model_path: Path) -> nn.Module:
         )
     parameter_names = {name for name, _ in tree_flatten(model.parameters())}
     missing = sorted(parameter_names - loaded_names)
+    if shard_files.is_partial(shard) and isinstance(shard, PipelineShardMetadata):
+        missing = [name for name in missing if _is_layer_needed_for_shard(name, shard)]
     if missing:
         preview = ", ".join(missing[:8])
         raise MissingWeightsError(
@@ -248,9 +266,12 @@ def load_mlx_items(
 
     if group is None:
         logger.info(f"Single device used for {bound_instance.instance}")
-        model_path = build_model_path(bound_instance.bound_shard.model_card.model_id)
+        model_path = build_model_path(
+            bound_instance.bound_shard.model_card.model_id,
+            bound_instance.bound_shard,
+        )
         start_time = time.perf_counter()
-        model = load_model_checked(model_path)
+        model = load_model_checked(model_path, bound_instance.bound_shard)
         # Eval layers one by one for progress reporting
         try:
             inner = get_inner_model(model)
@@ -319,9 +340,9 @@ def shard_and_load(
     shard_metadata: ShardMetadata,
     group: mx.distributed.Group,
 ) -> Generator[ModelLoadingResponse, None, tuple[nn.Module, TokenizerWrapper]]:
-    model_path = build_model_path(shard_metadata.model_card.model_id)
+    model_path = build_model_path(shard_metadata.model_card.model_id, shard_metadata)
 
-    model = load_model_checked(model_path)
+    model = load_model_checked(model_path, shard_metadata)
     logger.debug(model)
     if hasattr(model, "model") and isinstance(model.model, DeepseekV3Model):  # type: ignore
         pass

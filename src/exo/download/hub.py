@@ -12,8 +12,8 @@ import os
 import ssl
 import urllib.request
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping
-from contextlib import asynccontextmanager
-from typing import final
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from typing import Protocol, final
 from urllib.parse import quote, urlsplit
 
 import aiohttp
@@ -321,6 +321,34 @@ class Hub:
         ):
             _raise_for_status(response, repo, path)
             yield response
+
+    async def peer_manifest(self, repo: ModelId) -> tuple[str, list[RepoFile]] | None:
+        """The commit and files another node of the cluster downloads; none here."""
+        return None
+
+    def distrust(self, repo: ModelId, path: str) -> bool:
+        """The last copy of ``path`` failed its hash check. Whether it came from another
+        node of the cluster: never, from the Hub."""
+        return False
+
+
+class Source(Protocol):
+    """Where a download gets its commit, its file list and its files: the Hub, or the
+    cluster's other nodes before it (exo.download.peers)."""
+
+    async def resolve_commit(self, repo: ModelId, revision: str = "main") -> str: ...
+
+    async def list_files(self, repo: ModelId, commit: str) -> list[RepoFile]: ...
+
+    def open(
+        self, repo: ModelId, revision: str, path: str, offset: int = 0
+    ) -> AbstractAsyncContextManager[aiohttp.ClientResponse]: ...
+
+    async def peer_manifest(
+        self, repo: ModelId
+    ) -> tuple[str, list[RepoFile]] | None: ...
+
+    def distrust(self, repo: ModelId, path: str) -> bool: ...
 
 
 async def chunks(response: aiohttp.ClientResponse, size: int) -> AsyncGenerator[bytes]:

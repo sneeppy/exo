@@ -1,6 +1,7 @@
 """The routes the nodes of a cluster call on each other to serve requests without the master
 (exo.worker.serving), on the API's port. Only nodes of the cluster may call them: they hand tasks
-straight to runners.
+straight to runners. They also hand out the model files a node holds, for another node's
+download (exo.download.peers).
 
 A node started with --no-api still serves these (ClusterRoutesServer), with /node_id that other
 nodes probe to verify its addresses, but not the public API or the dashboard: requests for the
@@ -13,13 +14,21 @@ from collections.abc import AsyncGenerator, Callable
 from typing import Final, final
 
 import anyio
+from anyio import to_thread
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.responses import (
+    FileResponse,
+    JSONResponse,
+    Response,
+    StreamingResponse,
+)
 from loguru import logger
 
 from exo.api.listening_socket import serve_on_socket
+from exo.download import peers
+from exo.download.peers import MODEL_FILE_PATH, MODEL_MANIFEST_PATH
 from exo.shared.serving import is_member_address
-from exo.shared.types.common import CommandId, NodeId
+from exo.shared.types.common import CommandId, ModelId, NodeId
 from exo.shared.types.serving import Delivery, ServeRequest, serve_frames
 from exo.shared.types.state import State
 from exo.worker.serving import (
@@ -53,6 +62,8 @@ class ClusterRoutes:
         app.post(SERVE_PATH, response_model=None)(self.serve)
         app.post(DELIVER_PATH, response_model=None)(self.deliver)
         app.get(SERVING_PATH, response_model=None)(self.serving)
+        app.get(MODEL_FILE_PATH, response_model=None)(self.model_file)
+        app.get(MODEL_MANIFEST_PATH, response_model=None)(self.model_manifest)
 
     def _member_only(self, request: Request) -> JSONResponse | None:
         """403 unless the caller is a node of the cluster: these routes hand tasks straight to
@@ -124,6 +135,41 @@ class ClusterRoutes:
                 ],
                 "runners": host.runner_tasks() if host is not None else {},
             }
+        )
+
+    async def model_file(
+        self, request: Request, repo: str, commit: str, path: str
+    ) -> Response:
+        """A model file this node holds, for another node's download (Range supported)"""
+        if (refusal := self._member_only(request)) is not None:
+            return refusal
+        try:
+            found = await to_thread.run_sync(
+                peers.local_file, ModelId(repo), commit, path
+            )
+        except (OSError, ValueError):
+            found = None
+        if found is None:
+            return JSONResponse(
+                status_code=404, content={"detail": "This device hasn't that file"}
+            )
+        return FileResponse(found, media_type="application/octet-stream")
+
+    async def model_manifest(self, request: Request, repo: str) -> Response:
+        """The commit and files this node downloads of a model, for another node's"""
+        if (refusal := self._member_only(request)) is not None:
+            return refusal
+        try:
+            manifest = await to_thread.run_sync(peers.local_manifest, ModelId(repo))
+        except (OSError, ValueError):
+            manifest = None
+        if manifest is None:
+            return JSONResponse(
+                status_code=404, content={"detail": "This device hasn't that model"}
+            )
+        return Response(
+            content=manifest.model_dump_json(by_alias=True),
+            media_type="application/json",
         )
 
 

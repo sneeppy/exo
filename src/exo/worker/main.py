@@ -8,7 +8,11 @@ import anyio
 from anyio import BrokenResourceError, ClosedResourceError, to_thread
 from loguru import logger
 
-from exo.download.download_utils import is_read_only_model_dir, resolve_existing_model
+from exo.download.download_utils import (
+    downloaded_total,
+    is_read_only_model_dir,
+    resolve_existing_model,
+)
 from exo.routing.event_router import (
     EventRouterBrokenResourceError,
     EventRouterClosedResourceError,
@@ -389,17 +393,20 @@ class Worker:
                         self._failed_download_backoff.record_attempt(instance_id)
 
                     found_path = await to_thread.run_sync(
-                        resolve_existing_model, model_id, shard.model_card
+                        resolve_existing_model, model_id, shard.model_card, shard
                     )
                     if found_path is not None:
                         logger.info(f"Model {model_id} found at {found_path}")
+                        total = await to_thread.run_sync(
+                            downloaded_total, found_path, shard
+                        )
                         await self._report(
                             NodeDownloadProgress(
                                 download_progress=DownloadCompleted(
                                     node_id=self.node_id,
                                     shard_metadata=shard,
                                     model_directory=str(found_path),
-                                    total=shard.model_card.storage_size,
+                                    total=total,
                                     read_only=is_read_only_model_dir(found_path),
                                 )
                             )
