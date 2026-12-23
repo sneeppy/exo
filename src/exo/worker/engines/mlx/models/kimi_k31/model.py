@@ -16,6 +16,7 @@ from typing import Any, Literal, cast
 
 import mlx.core as mx
 import mlx.nn as nn
+from mlx.utils import tree_flatten
 from mlx_lm.models import kimi_k3
 from mlx_lm.models.base import (
     create_attention_mask,
@@ -23,6 +24,7 @@ from mlx_lm.models.base import (
     scaled_dot_product_attention,
 )
 from mlx_lm.models.cache import ArraysCache, CacheList, KVCache
+from mlx_lm.models.gated_delta import gated_delta_update, normalize_qk
 
 from exo.worker.runner.bootstrap import logger
 
@@ -33,6 +35,8 @@ TIMING_EVERY = int(os.environ.get("EXO_KIMI_TIMING_EVERY", "32"))
 TIMING_LAYERS = TIMING and os.environ.get("EXO_KIMI_TIMING_LAYERS", "0") == "1"
 TIMING_LAYERS_EVERY = int(os.environ.get("EXO_KIMI_TIMING_LAYERS_EVERY", "8"))
 TIMING_LAYERS_REPORT = int(os.environ.get("EXO_KIMI_TIMING_LAYERS_REPORT", "8"))
+BENCH = TIMING and os.environ.get("EXO_KIMI_BENCH", "0") == "1"
+BENCH_REPS = int(os.environ.get("EXO_KIMI_BENCH_REPS", "50"))
 
 
 @dataclass
@@ -284,6 +288,7 @@ class _TimingStats:
     detail_steps: int = 0
     detail_sums: dict[str, float] = field(default_factory=dict[str, float])
     detail_layers: dict[str, int] = field(default_factory=dict[str, int])
+    bench_done: bool = False
 
 
 _TIMING_STATS = _TimingStats()
@@ -484,6 +489,269 @@ def _report_layers(
     stats.detail_sums = {}
 
 
+def _module_bytes(*modules: Any) -> int:
+    return sum(
+        cast(mx.array, v).nbytes
+        for module in modules
+        for _, v in tree_flatten(module.parameters())
+    )
+
+
+def _bench(
+    results: list[tuple[str, float, int]], name: str, fn: Any, nbytes: int = 0
+) -> None:
+    """Average wall time of ``fn`` over ``BENCH_REPS`` lazy calls evaluated at once."""
+    for _ in range(3):
+        mx.eval(fn())
+    start = time.perf_counter()
+    outs = [fn() for _ in range(BENCH_REPS)]
+    mx.eval(outs)
+    ms = (time.perf_counter() - start) * 1000 / BENCH_REPS
+    results.append((name, ms, nbytes))
+
+
+def _bench_kda(
+    results: list[tuple[str, float, int]], layer: Any, x: mx.array
+) -> None:
+    a = layer.self_attn
+    heads, dim, proj = a.num_heads, a.head_dim, a.projection_dim
+    dtype = x.dtype
+    _bench(results, "kda.qkv_proj", lambda: a.qkv_proj(x), _module_bytes(a.qkv_proj))
+    if a.use_full_rank_gate:
+        _bench(results, "kda.g_proj", lambda: a.g_proj(x), _module_bytes(a.g_proj))
+    else:
+        _bench(
+            results,
+            "kda.g_ab_proj",
+            lambda: a.g_b_proj(a.g_a_proj(x)),
+            _module_bytes(a.g_a_proj, a.g_b_proj),
+        )
+    _bench(
+        results,
+        "kda.f_ab_b_proj",
+        lambda: (a.f_b_proj(a.f_a_proj(x)), a.b_proj(x)),
+        _module_bytes(a.f_a_proj, a.f_b_proj, a.b_proj),
+    )
+    o_in = mx.random.normal((1, 1, proj)).astype(dtype)
+    gate = mx.random.normal((1, 1, heads, dim)).astype(dtype)
+    conv_state = mx.zeros((1, a.conv_kernel - 1, 3 * proj), dtype=dtype)
+    ssm_state = mx.zeros((1, heads, dim, dim), dtype=mx.float32)
+    qkv = a.qkv_proj(x)
+    mx.eval(o_in, gate, conv_state, ssm_state, qkv)
+    _bench(results, "kda.o_proj", lambda: a.o_proj(o_in), _module_bytes(a.o_proj))
+    _bench(
+        results,
+        "kda.qkv_conv",
+        lambda: a.qkv_conv(qkv, conv_state, None, None),
+        _module_bytes(a.qkv_conv),
+    )
+    conv_out, _ = a.qkv_conv(qkv, conv_state, None, None)
+    q = conv_out[..., :proj].reshape(1, 1, heads, dim)
+    k = conv_out[..., proj : 2 * proj].reshape(1, 1, heads, dim)
+    v = conv_out[..., 2 * proj :].reshape(1, 1, heads, dim)
+    mx.eval(q, k, v)
+    _bench(
+        results,
+        "kda.normalize_qk",
+        lambda: normalize_qk(q, k, inv_scale=a.scale, eps=1e-6),
+    )
+    qn, kn = normalize_qk(q, k, inv_scale=a.scale, eps=1e-6)
+    a_logits = a.f_b_proj(a.f_a_proj(x)).reshape(1, 1, heads, dim)
+    b_logits = a.b_proj(x).reshape(1, 1, heads)
+    a_log = a.A_log.reshape(heads, 1)
+    dt_bias = a.dt_bias.reshape(heads, dim)
+    mx.eval(qn, kn, a_logits, b_logits, a_log, dt_bias)
+    _bench(
+        results,
+        "kda.gated_delta_update",
+        lambda: gated_delta_update(
+            qn,
+            kn,
+            v,
+            a_logits,
+            b_logits,
+            a_log,
+            dt_bias,
+            state=ssm_state,
+            mask=None,
+            use_kernel=True,
+            lower_bound=a.lower_bound,
+        ),
+        ssm_state.nbytes * 2,
+    )
+    _bench(
+        results,
+        "kda.o_norm_gate",
+        lambda: (a.o_norm(v) * mx.sigmoid(gate)).reshape(1, 1, -1),
+    )
+    step = a._step if a._step is not None else mx.compile(a._decode_core)  # pyright: ignore[reportPrivateUsage]
+    _bench(
+        results,
+        "kda.decode_core_compiled",
+        lambda: step(x, conv_state, ssm_state),
+        _module_bytes(a),
+    )
+    _bench(
+        results,
+        "kda.decode_core_eager",
+        lambda: a._decode_core(x, conv_state, ssm_state),  # pyright: ignore[reportPrivateUsage]
+        _module_bytes(a),
+    )
+    _bench(
+        results,
+        "kda.attn_call",
+        lambda: a(x, None, ArraysCache(size=2)),
+        _module_bytes(a),
+    )
+    blocks_eps = layer.eps
+    _bench(
+        results,
+        "kda.layer_call",
+        lambda: layer(x, None, ArraysCache(size=2), kimi_k3.ResidualBlocks(blocks_eps))[0],
+        _module_bytes(layer),
+    )
+
+
+def _bench_moe(results: list[tuple[str, float, int]], mlp: Any, x: mx.array) -> None:
+    args = mlp.args
+    num_experts = int(mlp.gate.weight.shape[0])
+    top_k = args.num_experts_per_token
+    _bench(results, "moe.gate", lambda: mlp.gate(x), _module_bytes(mlp.gate))
+    scores = mlp.gate(x)
+    mx.eval(scores)
+
+    def select() -> Any:
+        return kimi_k3._group_expert_select(  # pyright: ignore[reportPrivateUsage]
+            scores,
+            mlp.e_score_correction_bias,
+            top_k,
+            args.num_expert_group,
+            args.topk_group,
+            args.routed_scaling_factor,
+            args.moe_renormalize,
+        )
+
+    _bench(results, "moe.select", select)
+    inds, _ = select()
+    y = x
+    if mlp.latent_size is not None:
+        _bench(
+            results,
+            "moe.latent_down",
+            lambda: mlp.routed_expert_down_proj(x),
+            _module_bytes(mlp.routed_expert_down_proj),
+        )
+        y = mlp.routed_expert_down_proj(x)
+    mx.eval(inds, y)
+    expert_bytes = _module_bytes(mlp.switch_mlp) * top_k // max(num_experts, 1)
+    random_inds = [
+        mx.random.randint(0, num_experts, tuple(inds.shape)).astype(inds.dtype)
+        for _ in range(BENCH_REPS + 3)
+    ]
+    mx.eval(random_inds)
+    picks = iter(random_inds)
+    _bench(
+        results,
+        "moe.experts_random",
+        lambda: mlp.switch_mlp(y, next(picks)),
+        expert_bytes,
+    )
+    _bench(
+        results,
+        "moe.experts_same",
+        lambda: mlp.switch_mlp(y, inds),
+        expert_bytes,
+    )
+    if mlp.shared_experts is not None:
+        _bench(
+            results,
+            "moe.shared",
+            lambda: mlp.shared_experts(x),
+            _module_bytes(mlp.shared_experts),
+        )
+    if mlp.latent_size is not None:
+        latent = mx.random.normal((1, 1, mlp.latent_size)).astype(x.dtype)
+        mx.eval(latent)
+        norm = mlp.routed_expert_norm
+        up = mlp.routed_expert_up_proj
+        _bench(
+            results,
+            "moe.latent_up",
+            lambda: up(norm(latent) if norm is not None else latent),
+            _module_bytes(up),
+        )
+    _bench(results, "moe.call", lambda: mlp(x))
+
+
+def _run_bench(
+    text_model: kimi_k3.KimiK3TextModel,
+    stage: PipelineStage,
+    dtype: mx.Dtype,
+    layer_caches: list[Any],
+    ssm_mask: mx.array | None,
+) -> None:
+    """One-off decode microbenchmark of this rank's first KDA, attention and MoE layer
+    on fresh caches (the real caches are not touched)."""
+    rank = stage.group.rank()
+    prefix = f"kimi bench rank {rank} layers [{stage.start},{stage.end})"
+    layers = [
+        text_model.layers[i] for i in range(text_model.start_idx, text_model.end_idx)
+    ]
+    kda_i = next((i for i, layer in enumerate(layers) if layer.is_linear), None)
+    full_i = next((i for i, layer in enumerate(layers) if not layer.is_linear), None)
+    if kda_i is not None:
+        real_cache = layer_caches[kda_i]
+        logger.info(
+            f"{prefix} kda fast path check: ssm_mask is None {ssm_mask is None}, "
+            f"cache {type(real_cache).__name__}, lengths is None "
+            f"{getattr(real_cache, 'lengths', None) is None}, compiled step "
+            f"{layers[kda_i].self_attn._step is not None}"  # pyright: ignore[reportPrivateUsage]
+        )
+
+    results: list[tuple[str, float, int]] = []
+    start = time.perf_counter()
+    x = mx.random.normal((1, 1, text_model.args.hidden_size)).astype(dtype)
+    ref = mx.ones((256 * 1024 * 1024,), dtype=mx.bfloat16)
+    mx.eval(x, ref)
+    _bench(results, "ref.read_512MB", lambda: ref.sum(), ref.nbytes)
+    _bench(results, "ref.tiny_op", lambda: x + 1)
+    if kda_i is not None:
+        _bench_kda(results, layers[kda_i], x)
+    if full_i is not None:
+        layer = layers[full_i]
+        attn = layer.self_attn
+        kind = _attn_kind(layer)
+        make_cache = DSACache if isinstance(attn, KimiK31DSAAttention) else KVCache
+        _bench(
+            results,
+            f"{kind}.attn_call",
+            lambda: attn(x, None, make_cache()),
+            _module_bytes(attn),
+        )
+        eps = layer.eps
+        _bench(
+            results,
+            f"{kind}.layer_call",
+            lambda: layer(x, None, make_cache(), kimi_k3.ResidualBlocks(eps))[0],
+            _module_bytes(layer),
+        )
+    moe_layer = next(
+        (layer for layer in layers if isinstance(layer.mlp, kimi_k3.KimiK3SparseMoE)),
+        None,
+    )
+    if moe_layer is not None:
+        _bench_moe(results, moe_layer.mlp, x)
+
+    for name, ms, nbytes in results:
+        bandwidth = (
+            f" ({nbytes / 1e6:.1f}MB, {nbytes / ms / 1e6:.0f}GB/s)" if nbytes else ""
+        )
+        logger.info(f"{prefix} {name} {ms * 1000:.0f}us{bandwidth}")
+    logger.info(
+        f"{prefix} done in {time.perf_counter() - start:.1f}s, {BENCH_REPS} reps each"
+    )
+
+
 def _anchor_cache_dependency(cache_entry: object, dep: mx.array) -> None:
     """Ensure distributed sends evaluate before lazy cache writes are discarded."""
     if cache_entry is None:
@@ -546,6 +814,20 @@ def _forward_text_model(
         if text_model.use_attn_res
         else None
     )
+
+    if (
+        BENCH
+        and stage is not None
+        and int(h.shape[1]) == 1
+        and not _TIMING_STATS.bench_done
+    ):
+        _TIMING_STATS.bench_done = True
+        try:
+            _run_bench(text_model, stage, boundary_dtype, layer_caches, ssm_mask)
+        except Exception:  # noqa: BLE001
+            logger.opt(exception=True).warning("kimi bench failed")
+        if timer is not None:
+            timer = _StageTimer()
 
     if stage is not None and stage.previous_rank is not None:
         # Materialize before distributed recv so Metal GPU watchdog cannot time out.
