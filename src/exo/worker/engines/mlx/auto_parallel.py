@@ -82,7 +82,10 @@ def pipeline_auto_parallel(
 def tensor_auto_parallel(
     model: nn.Module,
     group: mx.distributed.Group,
+    units: list[int] | None = None,
 ) -> Generator[ModelLoadingResponse, None, nn.Module]:
+    """Split every layer between the ranks: equally, or by each rank's ``units`` for a family
+    whose placement rules set ``tensor_parallel_units``."""
     all_to_sharded_linear = partial(
         shard_linear,
         sharding="all-to-sharded",
@@ -137,6 +140,7 @@ def tensor_auto_parallel(
         sharded_to_all_linear,
         all_to_sharded_linear_in_place,
         sharded_to_all_linear_in_place,
+        units,
     )
 
     model = yield from tensor_parallel_sharding_strategy.shard_model(model)

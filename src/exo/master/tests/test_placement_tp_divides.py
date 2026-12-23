@@ -123,9 +123,8 @@ def test_a_strategy_that_keeps_hidden_whole_skips_the_hidden_size_check(
     assert _place_tensor(6, _card(hidden_size=7168)) == 6
 
 
-def test_kimi_k31_pro_runs_tensor_parallel_on_six_nodes_but_not_five() -> None:
+@pytest.mark.parametrize("nodes", [2, 4, 5, 6])
+def test_kimi_k31_pro_runs_tensor_parallel_on_any_node_count(nodes: int) -> None:
+    # Its nodes take whole units of the model, which needn't be equal
     kimi = _card(model_type="kimi_k31", hidden_size=7168, num_key_value_heads=96)
-    assert _place_tensor(6, kimi) == 6
-    assert _place_tensor(4, kimi) == 4
-    with pytest.raises(ValueError):
-        _place_tensor(5, kimi)
+    assert _place_tensor(nodes, kimi) == nodes

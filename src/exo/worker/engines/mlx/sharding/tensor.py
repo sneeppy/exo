@@ -45,6 +45,7 @@ class TensorParallelShardingStrategy(ABC):
         sharded_to_all_linear: Callable[..., nn.Linear],
         all_to_sharded_linear_in_place: Callable[..., None],
         sharded_to_all_linear_in_place: Callable[..., None],
+        units: list[int] | None = None,
     ):
         self.all_to_sharded_linear = all_to_sharded_linear
         self.sharded_to_all_linear = sharded_to_all_linear
@@ -52,6 +53,9 @@ class TensorParallelShardingStrategy(ABC):
         self.sharded_to_all_linear_in_place = sharded_to_all_linear_in_place
         self.group = group
         self.N = group.size()
+        # Each rank's share when they aren't equal; only families whose placement rules set
+        # tensor_parallel_units get it (see sharding.uneven)
+        self.units = units
 
     @abstractmethod
     def shard_model(

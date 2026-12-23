@@ -6,6 +6,7 @@ from datetime import datetime
 from typing import Sequence
 
 from exo.master.placement_utils import (
+    TENSOR_UNITS_HEADROOM,
     Cycle,
     filter_cycles_by_memory,
     get_mlx_jaccl_coordinators,
@@ -13,6 +14,9 @@ from exo.master.placement_utils import (
     get_mlx_ring_hosts_by_node,
     get_shard_assignments,
     get_smallest_cycles,
+    tensor_replicated_bytes,
+    tensor_unit_caps,
+    tensor_units_fit,
 )
 from exo.shared.models.model_cards import ModelId
 from exo.shared.topology import Topology
@@ -68,6 +72,7 @@ from exo.shared.types.worker.shards import (
     TensorShardMetadata,
 )
 from exo.utils.ports import random_ephemeral_port
+from exo.worker.engines.mlx.models.spec import PlacementRules
 from exo.worker.engines.mlx.models.spec_registry import placement_rules_for_model_type
 
 INSTANCE_META_BACKENDS: dict[InstanceMeta, list[Backend]] = {
@@ -198,6 +203,49 @@ def _tensor_share_too_large(
     )
 
 
+def _tensor_units_do_not_fit(
+    request: PlacementRequest,
+    cycles: Sequence[Cycle],
+    node_memory: Mapping[NodeId, MemoryUsage],
+    node_identities: Mapping[NodeId, NodeIdentity],
+    rules: PlacementRules,
+    caps: Mapping[NodeId, int],
+) -> str:
+    # Explain the group of nodes with the most room
+    cycle = max(cycles, key=lambda c: sum(caps[n] for n in c))
+    model_id = request.model_card.model_id
+    if rules.tensor_parallel_units is not None and (
+        len(cycle) > rules.tensor_parallel_units
+    ):
+        return (
+            f"Tensor sharding can split {model_id} between at most "
+            f"{rules.tensor_parallel_units} nodes, not {len(cycle)}"
+        )
+    if full := [n for n in cycle if caps[n] < 1]:
+        return (
+            f"Tensor sharding needs a part of {model_id} on each of {len(cycle)} nodes, but "
+            f"{_node_name(full[0], node_identities)} can use only about "
+            f"{node_memory[full[0]].ram_available.in_gb:.1f} GB"
+        )
+    # Every node after the first adds another copy of the weights that aren't split
+    needed = Memory.from_bytes(
+        request.model_card.resident_size.in_bytes
+        + tensor_replicated_bytes(request.model_card, rules) * (len(cycle) - 1)
+    )
+    usable = Memory.from_bytes(
+        int(
+            sum(node_memory[n].ram_available.in_bytes for n in cycle)
+            * (1 - TENSOR_UNITS_HEADROOM)
+        )
+    )
+    return (
+        f"Not enough memory: Tensor sharding of {model_id} between {len(cycle)} nodes needs "
+        f"{needed.in_gb:.1f} GB, but they can hold about {usable.in_gb:.1f} GB with "
+        f"{TENSOR_UNITS_HEADROOM:.0%} kept free, in parts of 1/{rules.tensor_parallel_units} "
+        "of the model. Use Pipeline sharding, or nodes with more memory"
+    )
+
+
 def shard_beyond_memory(
     shard_assignments: ShardAssignments,
     node_memory: Mapping[NodeId, MemoryUsage],
@@ -251,7 +299,14 @@ def shard_bytes(shard: ShardMetadata) -> int:
     """The memory a runner needs for its shard of the model."""
     storage = shard.model_card.resident_size.in_bytes
     if isinstance(shard, TensorShardMetadata):
-        return storage // shard.world_size
+        if shard.units is None:
+            return storage // shard.world_size
+        replicated = tensor_replicated_bytes(
+            shard.model_card,
+            placement_rules_for_model_type(shard.model_card.model_type),
+        )
+        units = shard.units[shard.device_rank]
+        return replicated + (storage - replicated) * units // sum(shard.units)
     if shard.n_layers == 0:
         return storage
     return storage * (shard.end_layer - shard.start_layer) // shard.n_layers
@@ -355,6 +410,33 @@ def place_instance(
             raise ValueError(
                 f"Requested Tensor sharding but this model does not support tensor parallelism: {request.model_card.model_id}"
             )
+    if (
+        request.sharding == Sharding.Tensor
+        and placement_rules.tensor_parallel_units is not None
+    ):
+        # Split by whole units, each node taking as many as it has memory for
+        total_units = placement_rules.tensor_parallel_units
+        caps = tensor_unit_caps(request.model_card, placement_rules, node_memory)
+        roomy_cycles = cycles_with_sufficient_memory
+        cycles_with_sufficient_memory = [
+            cycle
+            for cycle in roomy_cycles
+            # A single node runs the whole model unsplit (Pipeline, below)
+            if len(cycle) == 1
+            or tensor_units_fit(total_units, [caps[node] for node in cycle])
+        ]
+        if not cycles_with_sufficient_memory:
+            raise ValueError(
+                _tensor_units_do_not_fit(
+                    request,
+                    roomy_cycles,
+                    node_memory,
+                    node_identities or {},
+                    placement_rules,
+                    caps,
+                )
+            )
+    elif request.sharding == Sharding.Tensor:
         # TODO: the condition here for tensor parallel is not correct, but it works good enough for now.
         splits_kv_heads = placement_rules.tensor_parallel_splits_kv_heads
         splits_hidden = placement_rules.tensor_parallel_splits_hidden

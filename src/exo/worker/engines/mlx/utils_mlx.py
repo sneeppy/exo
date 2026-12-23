@@ -76,12 +76,26 @@ from exo.worker.engines.mlx.auto_parallel import (
     pipeline_auto_parallel,
     tensor_auto_parallel,
 )
+from exo.worker.engines.mlx.models.spec_registry import placement_rules_for_model_type
 from exo.worker.engines.mlx.sharding.pipeline import get_inner_model, get_layers
 from exo.worker.engines.mlx.types import Model
 from exo.worker.runner.bootstrap import logger
 
 
 def get_weights_size(model_shard_meta: ShardMetadata) -> Memory:
+    if (
+        isinstance(model_shard_meta, TensorShardMetadata)
+        and model_shard_meta.units is not None
+    ):
+        card = model_shard_meta.model_card
+        replicated = placement_rules_for_model_type(
+            card.model_type
+        ).tensor_parallel_replicated_fraction
+        units = model_shard_meta.units
+        share = units[model_shard_meta.device_rank] / sum(units)
+        return Memory.from_float_kb(
+            card.resident_size.in_kb * (replicated + (1 - replicated) * share)
+        )
     return Memory.from_float_kb(
         (model_shard_meta.end_layer - model_shard_meta.start_layer)
         / model_shard_meta.n_layers
@@ -335,7 +349,9 @@ def shard_and_load(
     match shard_metadata:
         case TensorShardMetadata():
             logger.info(f"loading model from {model_path} with tensor parallelism")
-            model = yield from tensor_auto_parallel(model, group)
+            if shard_metadata.units is not None:
+                logger.info(f"Tensor parallel units by rank: {shard_metadata.units}")
+            model = yield from tensor_auto_parallel(model, group, shard_metadata.units)
         case PipelineShardMetadata():
             logger.info(f"loading model from {model_path} with pipeline parallelism")
             model = yield from pipeline_auto_parallel(model, group, shard_metadata)
