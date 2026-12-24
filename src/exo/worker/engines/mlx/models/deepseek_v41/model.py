@@ -1618,6 +1618,24 @@ def _all_sum(layer: nn.Linear, group: mx.distributed.Group) -> nn.Linear:
     return cast(nn.Linear, cast(object, AllSum(layer, group)))
 
 
+def _slice_layer(
+    layer: DecoderLayer, units: Sequence[int], rank: int, heads: tuple[int, int]
+) -> None:
+    """Keep the rank's part of a layer's weights but o_a_proj's (see _keep_groups)."""
+    attn = layer.self_attn
+    slice_out(attn.q_b_proj, units, rank)
+    slice_in(attn.o_b_proj, units, rank)
+    attn.sinks = slice_axis(attn.sinks, *heads, 0)
+    switch_mlp = layer.mlp.experts.switch_mlp
+    slice_out(switch_mlp.gate_proj, units, rank)
+    slice_out(switch_mlp.up_proj, units, rank)
+    slice_in(switch_mlp.down_proj, units, rank)
+    shared = layer.mlp.shared_experts
+    slice_out(shared.gate_proj, units, rank)
+    slice_out(shared.up_proj, units, rank)
+    slice_in(shared.down_proj, units, rank)
+
+
 class Model(nn.Module):
     def __init__(self, config: ModelArgs):
         super().__init__()
@@ -1674,12 +1692,16 @@ class Model(nn.Module):
             engram.attach(hasher, table)
 
     def shard(
-        self, group: mx.distributed.Group, units: Sequence[int] | None = None
+        self,
+        group: mx.distributed.Group,
+        units: Sequence[int] | None = None,
+        presliced: bool = False,
     ) -> None:
         """Tensor parallelism: each rank keeps whole output groups (and their heads), and a
         slice of every expert's intermediate dimension. The compressor, indexer,
         hyper-connections and engram are replicated. With ``units``, rank r's part is
-        ``units[r]`` of ``sum(units)``; without, every rank's is the same."""
+        ``units[r]`` of ``sum(units)``; without, every rank's is the same. ``presliced``:
+        the loaded weights are already this rank's part (see slicing.py)."""
         size, rank = group.size(), group.rank()
         units = [1] * size if units is None else list(units)
         if len(units) != size:
@@ -1696,25 +1718,16 @@ class Model(nn.Module):
         self.model.tensor_group = group
         for layer in self.layers:
             attn = layer.self_attn
-            slice_out(attn.q_b_proj, units, rank)
-            # An output group reads only its own heads, so a rank keeps whole groups.
-            _keep_groups(attn.o_a_proj, first_group, end_group)
-            slice_in(attn.o_b_proj, units, rank)
+            if not presliced:
+                _slice_layer(layer, units, rank, (first_head, end_head))
+                # An output group reads only its own heads, so a rank keeps whole groups.
+                _keep_groups(attn.o_a_proj, first_group, end_group)
             attn.o_b_proj = _all_sum(attn.o_b_proj, group)
             attn.num_heads = end_head - first_head
             attn.o_groups = end_group - first_group
             attn._group_ids = mx.arange(attn.o_groups)[None]  # pyright: ignore[reportPrivateUsage]
-            attn.sinks = slice_axis(attn.sinks, first_head, end_head, 0)
             # The MoE sums the routed and shared experts' outputs over this group itself
             layer.mlp.sharding_group = group
-            switch_mlp = layer.mlp.experts.switch_mlp
-            slice_out(switch_mlp.gate_proj, units, rank)
-            slice_out(switch_mlp.up_proj, units, rank)
-            slice_in(switch_mlp.down_proj, units, rank)
-            shared = layer.mlp.shared_experts
-            slice_out(shared.gate_proj, units, rank)
-            slice_out(shared.up_proj, units, rank)
-            slice_in(shared.down_proj, units, rank)
 
     def sanitize(self, weights: dict[str, mx.array]) -> dict[str, mx.array]:
         """Rename the checkpoint's keys and keep its fp8 / fp4 weights packed (as mxfp8 /
@@ -1762,10 +1775,11 @@ class Model(nn.Module):
             if scale is not None:
                 value, scale = _repack(value, scale)
             if name.endswith(".o_a_proj.weight"):
-                # wo_a is block diagonal: split it back into its groups.
-                value = value.reshape(self.args.o_groups, -1, value.shape[-1])
+                # wo_a is block diagonal: split it back into its groups (a tensor
+                # parallel rank's part of the file has only its own, see slicing.py).
+                value = value.reshape(-1, self.args.o_lora_rank, value.shape[-1])
                 if scale is not None:
-                    scale = scale.reshape(self.args.o_groups, -1, scale.shape[-1])
+                    scale = scale.reshape(-1, self.args.o_lora_rank, scale.shape[-1])
             if name == "lm_head.weight":
                 value = value.astype(mx.float32)
             clean[name] = value

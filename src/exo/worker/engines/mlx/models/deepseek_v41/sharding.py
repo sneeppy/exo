@@ -18,7 +18,7 @@ class DeepseekV41ShardingStrategy(TensorParallelShardingStrategy):
         self, model: nn.Module
     ) -> Generator[ModelLoadingResponse, None, nn.Module]:
         assert isinstance(model, Model)
-        model.shard(self.group, self.units)
+        model.shard(self.group, self.units, self.presliced)
         layers = model.layers
         for i, layer in enumerate(layers):
             # A tensor is read whole before it is cut. The experts' are by far the largest,

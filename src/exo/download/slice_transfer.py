@@ -17,7 +17,7 @@ import hashlib
 import os
 import shutil
 import struct
-from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final, cast, final
@@ -203,6 +203,14 @@ class Slicer:
                 target = self.directory / file.path
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(self.model_dir / file.path, target)
+                self._done[file.path] = file.size
+        for file in slices.shared_files(self.model_dir, files, self.part.table):
+            if file.path not in self._done:
+                # The whole file, which stays in the model dir: a link takes no room
+                target = self.directory / file.path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.unlink(missing_ok=True)
+                os.link(self.model_dir / file.path, target)
                 self._done[file.path] = file.size
         self._write_record()
         return {
@@ -405,6 +413,50 @@ class Slicer:
         async with self._recording:
             await self._io(prune.remove, self.model_dir, self.manifest, [file])
             self.manifest = self.manifest.model_copy(update={"complete": False})
+
+
+async def owner_first(
+    hub: Source,
+    cluster: Cluster,
+    whole: transfer.Part,
+    part: Layout,
+    settings: DownloadSettings,
+    clock: Callable[[], float],
+) -> Callable[[transfer.Part, RepoFile], Awaitable[None]]:
+    """What to await before the download of each file. A file that every rank keeps
+    (``slices.shared_files``) comes from Hugging Face once: all ranks but one wait until a
+    node of the cluster has it."""
+    shared = await to_thread.run_sync(
+        slices.shared_files, whole.model_dir, whole.manifest.files, part.table
+    )
+    owner = slices.owners(shared, part.units)
+
+    async def wait(downloading: transfer.Part, file: RepoFile) -> None:
+        rank = owner.get(file.path)
+        if downloading.repo != whole.repo or rank is None or rank == part.rank:
+            return
+        if not isinstance(hub, PeerHub):
+            return
+        waited_since: float | None = None
+        while store.file_size(downloading.model_dir / file.path) != file.size:
+            for peer in hub.peers():
+                commit = downloading.manifest.commit
+                if await hub.holds(peer, whole.repo, commit, file):
+                    return
+            node = (cluster.nodes() or {}).get(rank)
+            now = clock()
+            if node is not None and cluster.downloading(node):
+                waited_since = None
+            elif waited_since is None:
+                waited_since = now
+            # As for a part (Slicer._patience): its owner may be about to start
+            if waited_since is not None and (
+                node is None or now - waited_since >= settings.slice_patience
+            ):
+                return
+            await anyio.sleep(settings.slice_poll_interval)
+
+    return wait
 
 
 def _key(file: RepoFile) -> str:

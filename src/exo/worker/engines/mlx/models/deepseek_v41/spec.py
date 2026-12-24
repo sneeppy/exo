@@ -1,3 +1,4 @@
+from exo.worker.engines.mlx.models.deepseek_v41.slicing import TENSOR_SLICES
 from exo.worker.engines.mlx.models.spec import FamilySpec, PlacementRules
 
 SPEC = FamilySpec(
@@ -15,6 +16,7 @@ SPEC = FamilySpec(
         # hyper-connections and the engram's projection: 5.1 of 300 GB.
         tensor_parallel_replicated_fraction=0.017,
     ),
+    tensor_slices=TENSOR_SLICES,
     # With fast synch, a tensor-parallel prefill over RDMA can stop making progress on
     # prompts of over about 1k tokens (where the sparse top-k selection starts).
     fast_synch=False,

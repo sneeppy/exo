@@ -69,9 +69,13 @@ class SliceRule:
 
     axis: int | None
     segments: int = 1
+    # Read from its file while the model runs: every rank keeps that file whole, and its
+    # part has a link to it instead of a copy (exo.download.slices.shared_files)
+    from_file: bool = False
 
 
 WHOLE = SliceRule(axis=None)
+FROM_FILE = SliceRule(axis=None, from_file=True)
 
 
 @final
