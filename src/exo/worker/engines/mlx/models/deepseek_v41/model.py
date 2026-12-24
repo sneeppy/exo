@@ -31,7 +31,7 @@ import json
 import math
 import re
 import struct
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol, Self, cast
@@ -40,9 +40,17 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 import numpy.typing as npt
-from mlx.nn.layers.distributed import shard_inplace, shard_linear, sum_gradients
+from mlx.nn.layers.distributed import sum_gradients
 from mlx_lm.models.base import BaseModelArgs
 from mlx_lm.models.switch_layers import SwitchGLU, SwitchLinear
+
+from exo.worker.engines.mlx.sharding.uneven import (
+    AllSum,
+    slice_axis,
+    slice_in,
+    slice_out,
+    unit_range,
+)
 
 IntArray = npt.NDArray[np.int64]
 ByteArray = npt.NDArray[np.uint8]
@@ -1596,9 +1604,18 @@ def _repack(weight: mx.array, scale: mx.array) -> tuple[mx.array, mx.array]:
     return weight.view(mx.uint32), scale
 
 
-def _shard_groups(_path: str, _weight: mx.array) -> int:
-    """o_a_proj's weight is [groups, rank, in]: split it by group."""
-    return 0
+def _keep_groups(o_a_proj: SwitchLinear, start: int, end: int) -> None:
+    """o_a_proj's weight (and a quantized one's scales) is [groups, rank, in]: keep the
+    rows of groups [start, end)."""
+    for name in ("weight", "scales", "biases"):
+        value = cast(mx.array | None, o_a_proj.get(name))
+        if value is not None:
+            setattr(o_a_proj, name, slice_axis(value, start, end, 0))
+
+
+def _all_sum(layer: nn.Linear, group: mx.distributed.Group) -> nn.Linear:
+    # Called like the linear layer it replaces
+    return cast(nn.Linear, cast(object, AllSum(layer, group)))
 
 
 class Model(nn.Module):
@@ -1656,37 +1673,48 @@ class Model(nn.Module):
                 )
             engram.attach(hasher, table)
 
-    def shard(self, group: mx.distributed.Group) -> None:
-        """Tensor parallelism: each rank keeps its whole output groups (and their heads),
-        and a slice of every expert's intermediate dimension. The compressor, indexer,
-        hyper-connections and engram are replicated."""
+    def shard(
+        self, group: mx.distributed.Group, units: Sequence[int] | None = None
+    ) -> None:
+        """Tensor parallelism: each rank keeps whole output groups (and their heads), and a
+        slice of every expert's intermediate dimension. The compressor, indexer,
+        hyper-connections and engram are replicated. With ``units``, rank r's part is
+        ``units[r]`` of ``sum(units)``; without, every rank's is the same."""
         size, rank = group.size(), group.rank()
+        units = [1] * size if units is None else list(units)
+        if len(units) != size:
+            raise ValueError(f"Got units for {len(units)} ranks, not {size}")
+        total = sum(units)
         heads, groups = self.args.num_attention_heads, self.args.o_groups
-        if heads % size or groups % size:
+        if heads % total or groups % total:
             raise ValueError(
-                f"Tensor parallelism over {size} ranks needs {size} to divide the "
+                f"Tensor parallelism in {total} parts needs {total} to divide the "
                 f"{heads} attention heads and the {groups} output groups."
             )
+        first_head, end_head = unit_range(units, rank, heads)
+        first_group, end_group = unit_range(units, rank, groups)
         self.model.tensor_group = group
         for layer in self.layers:
             attn = layer.self_attn
-            attn.q_b_proj = shard_linear(attn.q_b_proj, "all-to-sharded", group=group)
+            slice_out(attn.q_b_proj, units, rank)
             # An output group reads only its own heads, so a rank keeps whole groups.
-            shard_inplace(attn.o_a_proj, _shard_groups, group=group)
-            attn.o_b_proj = shard_linear(attn.o_b_proj, "sharded-to-all", group=group)
-            attn.num_heads //= size
-            attn.o_groups //= size
+            _keep_groups(attn.o_a_proj, first_group, end_group)
+            slice_in(attn.o_b_proj, units, rank)
+            attn.o_b_proj = _all_sum(attn.o_b_proj, group)
+            attn.num_heads = end_head - first_head
+            attn.o_groups = end_group - first_group
             attn._group_ids = mx.arange(attn.o_groups)[None]  # pyright: ignore[reportPrivateUsage]
-            attn.sinks = attn.sinks[rank * attn.num_heads : (rank + 1) * attn.num_heads]
+            attn.sinks = slice_axis(attn.sinks, first_head, end_head, 0)
+            # The MoE sums the routed and shared experts' outputs over this group itself
             layer.mlp.sharding_group = group
             switch_mlp = layer.mlp.experts.switch_mlp
-            for projection in (switch_mlp.gate_proj, switch_mlp.up_proj):
-                shard_inplace(projection, "all-to-sharded", group=group)
-            shard_inplace(switch_mlp.down_proj, "sharded-to-all", group=group)
+            slice_out(switch_mlp.gate_proj, units, rank)
+            slice_out(switch_mlp.up_proj, units, rank)
+            slice_in(switch_mlp.down_proj, units, rank)
             shared = layer.mlp.shared_experts
-            shard_inplace(shared.gate_proj, "all-to-sharded", group=group)
-            shard_inplace(shared.up_proj, "all-to-sharded", group=group)
-            shard_inplace(shared.down_proj, "sharded-to-all", group=group)
+            slice_out(shared.gate_proj, units, rank)
+            slice_out(shared.up_proj, units, rank)
+            slice_in(shared.down_proj, units, rank)
 
     def sanitize(self, weights: dict[str, mx.array]) -> dict[str, mx.array]:
         """Rename the checkpoint's keys and keep its fp8 / fp4 weights packed (as mxfp8 /

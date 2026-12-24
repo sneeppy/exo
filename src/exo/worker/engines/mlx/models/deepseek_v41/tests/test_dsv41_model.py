@@ -164,11 +164,11 @@ def _tiny_args(**overrides: object) -> ModelArgs:
     return replace(args, **overrides)
 
 
-def _tiny_model() -> Model:
-    args = _tiny_args()
+def _tiny_model(**overrides: object) -> Model:
+    args = _tiny_args(**overrides)
     layout = EngramLayout.from_args(args)
     rows = tuple(sum(p for per in layer for p in per) for layer in layout.primes)
-    args = _tiny_args(engram_num_embeddings=rows)
+    args = _tiny_args(engram_num_embeddings=rows, **overrides)
     mx.random.seed(0)
     model = Model(args)
     # random weights everywhere, small enough to keep activations sane
