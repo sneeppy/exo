@@ -12,15 +12,22 @@ from exo.worker.engines.mlx.sharding.tensor import TensorParallelShardingStrateg
 class DeepseekV41ShardingStrategy(TensorParallelShardingStrategy):
     """The model's own split (Model.shard): whole output groups and their heads per rank, a
     slice of every expert's intermediate dimension; the compressor, indexer,
-    hyper-connections and engram replicated."""
+    hyper-connections and engram replicated. With ``units``, each rank's share of both."""
 
     def shard_model(
         self, model: nn.Module
     ) -> Generator[ModelLoadingResponse, None, nn.Module]:
         assert isinstance(model, Model)
-        model.shard(self.group)
+        model.shard(self.group, self.units, self.presliced)
         layers = model.layers
         for i, layer in enumerate(layers):
+            # A tensor is read whole before it is cut. The experts' are by far the largest,
+            # so one at a time: a node may not have room for a whole layer besides its own
+            # part.
+            experts = layer.mlp.experts.switch_mlp
+            for projection in (experts.gate_proj, experts.up_proj, experts.down_proj):
+                mx.eval(projection.parameters())
+                mx.clear_cache()
             mx.eval(layer.parameters())
             mx.clear_cache()
             yield ModelLoadingResponse(layers_loaded=i, total=len(layers))

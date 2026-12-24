@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import os
 import time
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -30,7 +30,13 @@ from anyio import BrokenResourceError, ClosedResourceError, to_thread
 from loguru import logger
 
 from exo.download import prune, slice_transfer, slices, store, transfer
-from exo.download.hub import Hub, PermanentError, RevisionGoneError, Source
+from exo.download.hub import (
+    Hub,
+    PermanentError,
+    RepoFile,
+    RevisionGoneError,
+    Source,
+)
 from exo.download.peers import Peer, PeerHub
 from exo.download.store import NotEnoughSpaceError
 from exo.download.transfer import (
@@ -331,7 +337,10 @@ class DownloadCoordinator:
                     )
                     running.planned = True
                     await self._announce_progress(model, running)
-                    await transfer.download(hub, parts, progress, settings, self._locks)
+                    before = await self._owner_first(model, running, hub, parts[0])
+                    await transfer.download(
+                        hub, parts, progress, settings, self._locks, before
+                    )
                     await self._slice(model, running, hub, parts[0])
                     return parts[0].model_dir
                 except RevisionGoneError as error:
@@ -344,6 +353,22 @@ class DownloadCoordinator:
                             await to_thread.run_sync(store.forget_manifest, directory)
                     progress.reset()
         raise AssertionError("unreachable")
+
+    async def _owner_first(
+        self, model: _Model, running: _Running, hub: Source, whole: transfer.Part
+    ) -> Callable[[transfer.Part, RepoFile], Awaitable[None]] | None:
+        """See slice_transfer.owner_first."""
+        part = slices.layout_of(model.shard)
+        if part is None:
+            return None
+        return await slice_transfer.owner_first(
+            hub,
+            self._slicing_cluster(whole.repo, part),
+            whole,
+            part,
+            self.settings,
+            running.progress.clock,
+        )
 
     async def _slice(
         self, model: _Model, running: _Running, hub: Source, whole: transfer.Part

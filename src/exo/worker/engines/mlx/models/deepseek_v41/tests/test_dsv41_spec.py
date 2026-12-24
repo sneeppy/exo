@@ -14,5 +14,5 @@ def test_v41_runs_without_fast_synch_and_other_models_keep_it() -> None:
 
 def test_v41_tensor_parallelism_keeps_whole_output_groups() -> None:
     rules = placement_rules_for_model_type("deepseek_v41")
-    assert rules.tensor_parallel_divides == (8,)
+    assert rules.tensor_parallel_units == 8
     assert not rules.tensor_parallel_splits_kv_heads

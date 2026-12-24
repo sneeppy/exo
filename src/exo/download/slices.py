@@ -7,7 +7,9 @@ the files a model loads besides its weights, so the directory loads like a model
 
 The weight files themselves (the sources) are shared out: each is kept by one rank
 (:func:`owners`), so the cluster holds the model once, plus the parts. Weights outside the
-index (a vision tower) aren't split, and stay in the model dir of every node.
+index (a vision tower) aren't split, and stay in the model dir of every node. So do files
+with tensors read from them while the model runs (:func:`shared_files`), which the parts
+link to.
 
     <model dir>/config.json, vision/...           on every node
     <model dir>/model-00001-of-00369.safetensors  on the rank that owns it
@@ -35,7 +37,7 @@ from pydantic import ValidationError
 from exo.download.hub import RepoFile
 from exo.shared.types.worker.shards import ShardMetadata, sliced_units
 from exo.utils.pydantic_ext import FrozenModel
-from exo.worker.engines.mlx.models.spec import TensorSlices
+from exo.worker.engines.mlx.models.spec import SliceRule, TensorSlices
 from exo.worker.engines.mlx.models.spec_registry import family_spec_for_model_type
 
 KEEP_SOURCES_VARIABLE: Final = "EXO_TENSOR_SLICES_KEEP_SOURCES"
@@ -124,8 +126,26 @@ def layout_of(shard: ShardMetadata | None) -> Layout | None:
 def split_files(
     model_dir: Path, files: Sequence[RepoFile], table: TensorSlices
 ) -> list[RepoFile] | None:
-    """The weight files named in the model's index, in order. None if there is no index here,
-    or it names a tensor the family has no rule for: such a model is loaded from whole files."""
+    """The weight files named in the model's index that are split, in order. None if there
+    is no index here, or it names a tensor the family has no rule for: such a model is loaded
+    from whole files."""
+    weights = _weight_files(model_dir, files, table)
+    return None if weights is None else weights[0]
+
+
+def shared_files(
+    model_dir: Path, files: Sequence[RepoFile], table: TensorSlices
+) -> list[RepoFile]:
+    """The index's weight files every rank keeps whole, for the tensors read from them while
+    the model runs (``SliceRule.from_file``)."""
+    weights = _weight_files(model_dir, files, table)
+    return [] if weights is None else weights[1]
+
+
+def _weight_files(
+    model_dir: Path, files: Sequence[RepoFile], table: TensorSlices
+) -> tuple[list[RepoFile], list[RepoFile]] | None:
+    """(split, shared) weight files of the index"""
     indexes = [f for f in files if f.path.endswith(INDEX_SUFFIX) and "/" not in f.path]
     if len(indexes) != 1:
         return None
@@ -138,13 +158,24 @@ def split_files(
     if not isinstance(raw, dict) or not raw:
         return None
     weight_map = cast(dict[object, object], raw)
-    if any(not isinstance(k, str) or table.rule(k) is None for k in weight_map):
-        return None
+    rules: list[tuple[SliceRule, str]] = []
+    for key, name in weight_map.items():
+        rule = table.rule(key) if isinstance(key, str) else None
+        if rule is None:
+            return None
+        rules.append((rule, str(name)))
     listed = {f.path: f for f in files}
-    names = {str(name) for name in weight_map.values()}
+    names = {name for _, name in rules}
     if not names <= listed.keys():
         return None
-    return [listed[name] for name in sorted(names)]
+    shared = {name for rule, name in rules if rule.from_file}
+    # A file that stays whole can't hold what is to be split
+    if any(rule.axis is not None and name in shared for rule, name in rules):
+        return None
+    return (
+        [listed[name] for name in sorted(names - shared)],
+        [listed[name] for name in sorted(shared)],
+    )
 
 
 def owners(split: Sequence[RepoFile], units: Sequence[int]) -> dict[str, int]:
@@ -276,7 +307,12 @@ def is_complete(
         return False
     done = finished(model_dir, commit, part)
     whole = {f.path for f in files} - {f.path for f in split}
-    return all(f.path in done for f in [*split, *loaded_beside(files, split)]) and all(
+    needed = [
+        *split,
+        *shared_files(model_dir, files, part.table),
+        *loaded_beside(files, split),
+    ]
+    return all(f.path in done for f in needed) and all(
         _size(model_dir / f.path) == f.size for f in files if f.path in whole
     )
 

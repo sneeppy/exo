@@ -385,15 +385,19 @@ async def download(
     progress: Progress,
     settings: DownloadSettings,
     locks: Locks,
+    before: Callable[[Part, RepoFile], Awaitable[None]] | None = None,
 ) -> None:
     """Fetch every file of every part; mark each manifest complete when done.
 
+    ``before`` is awaited ahead of each file, without taking one of the parallel slots.
     Only one download writes a repo dir at a time (models can share a vision
     weights repo). The first error retrying can't fix cancels the other files.
     """
     semaphore = anyio.Semaphore(settings.parallel_files)
 
     async def one(part: Part, file: RepoFile) -> None:
+        if before is not None:
+            await before(part, file)
         async with semaphore:
             await fetch_file(hub, part, file, progress, settings, locks)
 
