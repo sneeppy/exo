@@ -325,11 +325,8 @@ def earlier_tensor_units(
         if any(caps.get(n, 0) < u for n, u in zip(order, units, strict=True)):
             continue
         for cycle in cycles:
-            if len(cycle) != len(order) or order[0] not in cycle.node_ids:
-                continue
-            first = cycle.node_ids.index(order[0])
-            if [*cycle.node_ids[first:], *cycle.node_ids[:first]] == order:
-                return Cycle(node_ids=order), list(units)
+            if list(cycle.node_ids) == order:
+                return cycle, list(units)
     return None
 
 

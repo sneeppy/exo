@@ -216,6 +216,29 @@ def test_the_split_stays_when_free_memory_changes_a_little() -> None:
 
 
 @pytest.mark.usefixtures("per_node_download")
+def test_an_earlier_split_in_another_order_gives_way_to_the_order_of_names() -> None:
+    nodes = [NodeId(f"node{i}") for i in range(6)]
+    free = {node: 400.0 for node in nodes}
+    first = _place(_kimi(), free)
+    ranks = {node: shard.device_rank for node, shard in _shards(first).items()}
+    assert ranks == {node: i for i, node in enumerate(nodes)}
+    # The same order but for where it starts, as an older master might have chosen
+    moved = {
+        node: [
+            DownloadCompleted(
+                node_id=node,
+                shard_metadata=shard.model_copy(
+                    update={"device_rank": (shard.device_rank + 2) % 6}
+                ),
+                total=Memory(),
+            )
+        ]
+        for node, shard in _shards(first).items()
+    }
+    assert _split(_place(_kimi(), free, downloads=moved)) == _split(first)
+
+
+@pytest.mark.usefixtures("per_node_download")
 def test_the_split_changes_when_it_no_longer_fits() -> None:
     nodes = [NodeId() for _ in range(6)]
     before = dict(zip(nodes, [490.0, 490.0, 240.0, 240.0, 240.0, 240.0], strict=True))

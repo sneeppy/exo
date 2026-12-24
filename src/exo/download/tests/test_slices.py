@@ -690,9 +690,12 @@ async def test_room_is_what_is_free_and_what_is_given_up(
 
 
 def cluster(
-    units: list[int] | None = UNITS, status: RunnerStatus | None = None
+    units: list[int] | None = UNITS,
+    status: RunnerStatus | None = None,
+    order: Mapping[int, str] = NODES,
 ) -> State:
-    """The model placed on the three nodes; ``status`` is the last runner's"""
+    """The model placed on the three nodes, ``order`` naming each rank's; ``status`` is
+    node2's runner's"""
     runners = {NodeId(name): RunnerId() for name in NODES.values()}
     instance = MlxRingInstance(
         instance_id=InstanceId(),
@@ -700,7 +703,7 @@ def cluster(
             model_id=REPO,
             runner_to_shard={
                 runners[NodeId(name)]: tensor(rank, units)
-                for rank, name in NODES.items()
+                for rank, name in order.items()
             },
             node_to_runner=runners,
         ),
@@ -852,6 +855,32 @@ async def test_other_units_make_another_part_and_delete_the_old(
     assert status.shard_metadata == tensor(0, units)
     kept = slices.slices_dir(directory, commit_of(hub), part_of(0, units))
     assert list((directory / slices.SLICES_DIR).iterdir()) == [kept]
+
+
+async def test_a_node_with_another_rank_keeps_its_sources_until_their_owner_has_them(
+    hub: FakeHub, tmp_path: Path
+) -> None:
+    models = tmp_path / "models"
+    directory = write_copy(models, hub, OWN[0])
+    one, two = others(tmp_path, hub, 1, 2)
+    async with serving(one, two) as peers:
+        with models_in(models):
+            node = Node(peers)
+            assert isinstance(await node.download(tensor(0)), DownloadCompleted)
+            # The same nodes in another order: node0 is rank 2 now, and node1 rank 0
+            node.state = cluster(order={0: "node1", 1: "node2", 2: "node0"})
+            assert isinstance(await node.download(tensor(2)), DownloadCompleted)
+            check_part(directory, hub, 2)
+            assert weights_in(directory) == OWN[0] | OWN[2]
+            kept = slices.slices_dir(directory, commit_of(hub), part_of(2))
+            assert list((directory / slices.SLICES_DIR).iterdir()) == [kept]
+
+            # node1 has its new sources: node0 gives them up
+            write_copy(tmp_path / "node1", hub, OWN[0] | OWN[1])
+            await node.rescan()
+            check_part(directory, hub, 2)
+            assert weights_in(directory) == OWN[2]
+    assert hub.body_bytes() == 0
 
 
 async def test_a_read_only_copy_is_used_whole(hub: FakeHub, tmp_path: Path) -> None:

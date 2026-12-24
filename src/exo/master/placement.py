@@ -1,3 +1,4 @@
+import re
 from collections import defaultdict
 from collections.abc import Mapping
 from collections.abc import Set as AbstractSet
@@ -153,6 +154,33 @@ def _cycle_download_score(
         _get_node_download_fraction(node_id, model_id, download_status)
         for node_id in cycle
     )
+
+
+def _in_name_order(
+    cycles: Sequence[Cycle], node_identities: Mapping[NodeId, NodeIdentity]
+) -> list[Cycle]:
+    """One order for each group of nodes, by their names as far as the links between them
+    allow, and the groups sorted the same way.
+
+    A node's place in the cycle is its rank, and the files it keeps follow its rank: an
+    order that depended on which node was found first would move them after a restart.
+    """
+
+    def name(node_id: NodeId) -> tuple[str, str]:
+        identity = node_identities.get(node_id)
+        friendly = "" if identity is None else identity.friendly_name.casefold()
+        # Numbers as numbers: mac-studio-2 before mac-studio-10
+        return re.sub(r"\d+", lambda found: found[0].zfill(20), friendly), node_id
+
+    best: dict[frozenset[NodeId], tuple[list[tuple[str, str]], Cycle]] = {}
+    for cycle in cycles:
+        first = cycle.node_ids.index(min(cycle.node_ids, key=name))
+        order = [*cycle.node_ids[first:], *cycle.node_ids[:first]]
+        names = [name(node_id) for node_id in order]
+        nodes = frozenset(order)
+        if nodes not in best or names < best[nodes][0]:
+            best[nodes] = (names, Cycle(node_ids=order))
+    return [cycle for _, cycle in sorted(best.values(), key=lambda each: each[0])]
 
 
 def _not_enough_memory(
@@ -544,10 +572,12 @@ def place_instance(
     ]
 
     resolved_download_status = download_status or {}
-    candidate_cycles = (
-        cycles_with_leaf_nodes if cycles_with_leaf_nodes != [] else smallest_cycles
+    candidate_cycles = _in_name_order(
+        cycles_with_leaf_nodes if cycles_with_leaf_nodes != [] else smallest_cycles,
+        node_identities or {},
     )
 
+    # Of equally good groups of nodes, the first by name
     selected_cycle = max(
         candidate_cycles,
         key=lambda cycle: (

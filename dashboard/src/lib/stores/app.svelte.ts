@@ -482,7 +482,17 @@ function transformTopology(
   const nodes: Record<string, NodeInfo> = {};
   const edges: TopologyEdge[] = [];
 
-  for (const nodeId of raw.nodes || []) {
+  // By name, as placement numbers the ranks (exo.master.placement), so that the
+  // topology graph shows them clockwise from the top. Its order is this one.
+  const byName = (nodeId: string) =>
+    granularState.nodeIdentities?.[nodeId]?.friendlyName ?? "";
+  const nodeIds = [...(raw.nodes || [])].sort(
+    (a, b) =>
+      byName(a).localeCompare(byName(b), undefined, { numeric: true }) ||
+      a.localeCompare(b),
+  );
+
+  for (const nodeId of nodeIds) {
     if (!nodeId) continue;
 
     // Get data from granular state mappings
