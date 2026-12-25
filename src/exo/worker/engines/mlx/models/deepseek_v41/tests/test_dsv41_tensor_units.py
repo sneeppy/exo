@@ -11,6 +11,7 @@ import json
 import multiprocessing as mp
 import os
 import re
+import struct
 import tempfile
 from dataclasses import asdict
 from pathlib import Path
@@ -108,6 +109,19 @@ def _fp4(rows: int, columns: int) -> tuple[mx.array, mx.array]:
     return packed.astype(mx.int8), scale.astype(mx.uint8)
 
 
+def _as_published(path: Path) -> None:
+    """Give the FP8 weights and the scales the types the released files declare, which MLX
+    reads as uint8 and writes back as U8."""
+    data = path.read_bytes()
+    (length,) = cast(tuple[int], struct.unpack("<Q", data[:8]))
+    header = cast(dict[str, dict[str, object]], json.loads(data[8 : 8 + length]))
+    for name, tensor in header.items():
+        if name != "__metadata__" and tensor["dtype"] == "U8":
+            tensor["dtype"] = "F8_E8M0" if name.endswith(".scale") else "F8_E4M3"
+    encoded = json.dumps(header).encode()
+    path.write_bytes(struct.pack("<Q", len(encoded)) + encoded + data[8 + length :])
+
+
 def _checkpoint(directory: Path) -> list[str]:
     """Write a random model as DeepSeek lays one out: a file per layer, one for each engram,
     one for the rest. The names of the files."""
@@ -148,6 +162,7 @@ def _checkpoint(directory: Path) -> list[str]:
         mx.save_safetensors(  # pyright: ignore[reportUnknownMemberType]
             str(directory / file), tensors
         )
+        _as_published(directory / file)
         weight_map |= dict.fromkeys(tensors, file)
     (directory / "model.safetensors.index.json").write_text(
         json.dumps({"weight_map": weight_map})
