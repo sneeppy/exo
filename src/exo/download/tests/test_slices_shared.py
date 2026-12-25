@@ -28,9 +28,13 @@ COMMIT = "c" * 40
 _TENSORS: dict[str, dict[str, tuple[str, np.ndarray]]] = {
     "model-00001-of-00003.safetensors": {
         "layers.0.attn.wq_b.weight": (
-            "U8",
+            "F8_E4M3",
             np.arange(96, dtype=np.uint8).reshape(12, 8),
-        )
+        ),
+        "layers.0.attn.wq_b.scale": (
+            "F8_E8M0",
+            np.arange(12, dtype=np.uint8).reshape(12, 1),
+        ),
     },
     "model-00002-of-00003.safetensors": {
         "layers.0.ffn.experts.0.w2.weight": (
@@ -39,8 +43,8 @@ _TENSORS: dict[str, dict[str, tuple[str, np.ndarray]]] = {
         )
     },
     ENGRAM: {
-        "layers.1.engram.embed.weight": ("U8", np.zeros((50, 8), dtype=np.uint8)),
-        "layers.1.engram.embed.scale": ("U8", np.zeros((50, 1), dtype=np.uint8)),
+        "layers.1.engram.embed.weight": ("F8_E4M3", np.zeros((50, 8), dtype=np.uint8)),
+        "layers.1.engram.embed.scale": ("F8_E8M0", np.zeros((50, 1), dtype=np.uint8)),
         "layers.1.engram.q_weight": ("BF16", np.zeros((4, 8), dtype=np.uint16)),
     },
 }
